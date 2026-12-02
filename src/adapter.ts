@@ -203,6 +203,39 @@ export abstract class CouchDBAdapter<
     return models;
   }
 
+  /**
+   * @description Normalizes a top-level model value for persistence
+   * @summary An explicit `null` clears the property. List relations (one-to-many
+   * and many-to-many) are stored as an empty array; every other property is
+   * omitted from the document, so a cleared property is stored exactly like one
+   * that was never set. Callers skip the returned `undefined`.
+   * @template M - The model type
+   * @param {Constructor<M>} clazz - The model constructor
+   * @param {string} key - The property name
+   * @param {any} value - The value to normalize
+   * @return The value to persist, or `undefined` when the property must be omitted
+   */
+  protected normalizeNullProperty<M extends Model>(
+    clazz: Constructor<M>,
+    key: keyof M | string,
+    value: any
+  ): any {
+    if (value !== null) return value;
+    let relation: { key?: string } | undefined;
+    try {
+      relation = Model.relations(clazz, key as keyof M) as unknown as {
+        key?: string;
+      };
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    } catch (e: unknown) {
+      relation = undefined;
+    }
+    return relation?.key === PersistenceKeys.ONE_TO_MANY ||
+      relation?.key === PersistenceKeys.MANY_TO_MANY
+      ? []
+      : undefined;
+  }
+
   override prepare<M extends Model>(
     model: M,
     ...args: ContextualArgs<C>
@@ -218,6 +251,12 @@ export abstract class CouchDBAdapter<
         );
         if (this.isReserved(mappedProp))
           throw new InternalError(`Property name ${mappedProp} is reserved`);
+        val = this.normalizeNullProperty(
+          model.constructor as Constructor<M>,
+          key as keyof M,
+          val
+        );
+        if (typeof val === "undefined") return accum;
         val = val instanceof Date ? new Date(val) : val;
         accum[mappedProp] = val;
         return accum;
