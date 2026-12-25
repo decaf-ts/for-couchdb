@@ -269,6 +269,15 @@ export function collectViewMetadata(
   );
 }
 
+/**
+ * @description Generates CouchDB design documents from model view metadata
+ * @summary Collects the view, group-by, count, sum, max, min, and distinct metadata declared on each supplied model and groups the resulting views by design-document identifier. Each view uses its declared name or a generated name and is normalized into a JavaScript `map` with an optional `reduce`; views that name the same design document are merged into one document. The function is silent and writes nothing to the console or stdout.
+ * @template M - The model type that extends `Model`
+ * @param {Array<Constructor<M>>} models - Model constructors whose view metadata should be collected
+ * @returns {CouchDBDesignDoc[]} The generated CouchDB design documents, one per distinct design-document identifier
+ * @function generateViews
+ * @memberOf module:for-couchdb
+ */
 export function generateViews<M extends Model>(
   models: Constructor<M>[]
 ): CouchDBDesignDoc[] {
@@ -289,7 +298,6 @@ export function generateViews<M extends Model>(
     const metas = viewKeys.flatMap(([key, kind]) =>
       collectViewMetadata(m, key, kind)
     );
-    console.log("generateViews", tableName, metas.length);
 
     metas.forEach((meta) => {
       const attr = meta.attribute;

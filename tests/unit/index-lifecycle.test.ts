@@ -8,6 +8,7 @@ import {
   OrderDirection,
   pk,
   table,
+  view,
 } from "@decaf-ts/core";
 import { Model, model, ModelArg } from "@decaf-ts/decorator-validation";
 import { uses } from "@decaf-ts/decoration";
@@ -25,6 +26,7 @@ import {
   getEqualitySelectorFields,
   warnScanProneMangoOperators,
 } from "../../src/query/planner";
+import { generateViews } from "../../src/views/generator";
 
 Model.setBuilder(Model.fromModel);
 
@@ -147,6 +149,21 @@ class WebhookShapedFixture extends Model {
   }
 }
 
+@table("view_generation_fixture")
+@model()
+class ViewGenerationFixture extends Model {
+  @pk()
+  id!: string;
+
+  @column()
+  @view({ name: "by_status", ddoc: "silent_view_ddoc" })
+  status!: string;
+
+  constructor(arg?: ModelArg<ViewGenerationFixture>) {
+    super(arg);
+  }
+}
+
 describe("generated index validation", () => {
   it("rejects a generated index whose own field is repeated in its composition", () => {
     expect(() => generateIndexes([MalformedDuplicateFixture])).toThrow(
@@ -223,6 +240,37 @@ describe("generated index validation", () => {
 
     expect(findGeneratedIndexIssues(indexes)).toEqual([]);
     expect(() => validateGeneratedIndexes(indexes)).not.toThrow();
+  });
+});
+
+describe("generateViews console silence", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("emits no console or stdout output for models with and without views", () => {
+    const logSpy = jest
+      .spyOn(console, "log")
+      .mockImplementation(() => undefined);
+    const writeSpy = jest
+      .spyOn(process.stdout, "write")
+      .mockImplementation((() => true) as any);
+    try {
+      const views = generateViews([
+        WebhookShapedFixture,
+        ViewGenerationFixture,
+      ]);
+
+      expect(views.length).toBeGreaterThan(0);
+      expect(
+        views.some((doc) => doc._id === "_design/silent_view_ddoc")
+      ).toBe(true);
+      expect(logSpy).not.toHaveBeenCalled();
+      expect(writeSpy).not.toHaveBeenCalled();
+    } finally {
+      writeSpy.mockRestore();
+      logSpy.mockRestore();
+    }
   });
 });
 
@@ -780,6 +828,37 @@ describe("CouchDBAdapter index lifecycle", () => {
     expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining("index boom")
     );
+    Adapter.unregister(alias);
+  });
+
+  it("shutdown awaits a pending coalesced index promise before completing", async () => {
+    const { adapter, alias, indexSpy } = lifecycleAdapter();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    indexSpy.mockImplementation(async () => pending);
+
+    class ShutdownLifecycleModel extends Model {
+      constructor(arg?: ModelArg<ShutdownLifecycleModel>) {
+        super(arg);
+      }
+    }
+
+    const first = adapter.ensureIndexes(ShutdownLifecycleModel as any);
+    const second = adapter.ensureIndexes(ShutdownLifecycleModel as any);
+    expect(indexSpy).toHaveBeenCalledTimes(1);
+
+    let shutdownResolved = false;
+    const shutdownPromise = adapter.shutdown().then(() => {
+      shutdownResolved = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(shutdownResolved).toBe(false);
+
+    release();
+    await Promise.all([first, second, shutdownPromise]);
+    expect(shutdownResolved).toBe(true);
     Adapter.unregister(alias);
   });
 });

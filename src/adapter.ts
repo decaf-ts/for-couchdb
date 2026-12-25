@@ -6,6 +6,7 @@ import {
   Paginator,
   RawResult,
   ContextualArgs,
+  MaybeContextualArg,
   PreparedModel,
   CONDITIONAL_UPDATE_GUARD,
   type ConditionalUpdateGuard,
@@ -273,6 +274,43 @@ export abstract class CouchDBAdapter<
     } finally {
       if (this._initialization === run) this._initialization = undefined;
     }
+  }
+
+  /**
+   * @description Shuts down the adapter after settling pending index work
+   * @summary Awaits any in-flight index promises tracked by this adapter through {@link CouchDBAdapter.settleIndexes} before delegating to the base adapter `shutdown`, so teardown does not close the connection while generated indexes are still being created. A failure while settling indexes is logged and swallowed so the base shutdown still runs; errors raised by the base shutdown itself propagate to the caller.
+   * @param {...MaybeContextualArg<C>} args - Contextual shutdown arguments forwarded to the base adapter shutdown
+   * @returns {Promise<void>} A promise that resolves after pending indexes settle and the base shutdown completes
+   * @mermaid
+   * %%{init: {"theme":"base","themeVariables":{"actorBkg":"#eef4ff","actorBorder":"#a9c4f5","actorTextColor":"#1f2937","activationBkgColor":"#eef4ff","activationBorderColor":"#a9c4f5","signalColor":"#1f2937","signalTextColor":"#1f2937"}}}%%
+   * sequenceDiagram
+   *   autonumber
+   *   participant Caller
+   *   participant Adapter as CouchDBAdapter
+   *   participant Base as Adapter
+   *
+   *   Caller->>Adapter: shutdown(args)
+   *   activate Adapter
+   *   Adapter->>Adapter: settleIndexes()
+   *   alt settling fails
+   *     Adapter->>Adapter: log error
+   *   end
+   *   Adapter->>Base: super.shutdown(...args)
+   *   activate Base
+   *   Base-->>Adapter: resolved
+   *   deactivate Base
+   *   Adapter-->>Caller: resolved
+   *   deactivate Adapter
+   */
+  override async shutdown(...args: MaybeContextualArg<C>): Promise<void> {
+    try {
+      await this.settleIndexes();
+    } catch (e: any) {
+      this.log.error(
+        `Failed to settle pending indexes during shutdown: ${e?.message ?? e}`
+      );
+    }
+    await super.shutdown(...args);
   }
 
   override repository<

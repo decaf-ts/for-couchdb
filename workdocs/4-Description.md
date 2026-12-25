@@ -4,7 +4,7 @@ The Decaf CouchDB Module is a versatile persistence layer designed to provide se
 
 #### Core Components
 
-1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD plumbing, revision metadata, table-scoped document ids, error translation, statement creation, and initialization of model indexes. Its index lifecycle tracks models registered through the `registerModel` hook or `ensureIndexes(...models)`: `initialize()` indexes the union of `Adapter.models(flavour)`, `Adapter.models(alias)`, and registered models idempotently, coalescing concurrent per-model index work and settling pending promises via `settleIndexes()` before queries run. Index failures are logged per model and do not reject `initialize()`. Concrete backends such as `@decaf-ts/for-nano` and `@decaf-ts/for-pouch` extend it; you can extend it yourself for other CouchDB clients.
+1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD plumbing, revision metadata, table-scoped document ids, error translation, statement creation, and initialization of model indexes. Its index lifecycle tracks models registered through the `registerModel` hook or `ensureIndexes(...models)`: `initialize()` indexes the union of `Adapter.models(flavour)`, `Adapter.models(alias)`, and registered models idempotently, coalescing concurrent per-model index work and settling pending promises via `settleIndexes()` before queries run. Index failures are logged per model and do not reject `initialize()`. `shutdown()` awaits pending index settlement before completing adapter teardown; settlement failures there are logged and never thrown. Concrete backends such as `@decaf-ts/for-nano` and `@decaf-ts/for-pouch` extend it; you can extend it yourself for other CouchDB clients.
 
 2. **Query System**: A powerful query builder with support for CouchDB's Mango queries:
    - **CouchDBStatement**: Provides a fluent interface for building type-safe Mango queries
@@ -28,6 +28,6 @@ The Decaf CouchDB Module is a versatile persistence layer designed to provide se
    - **Connection Management**: `wrapDocumentScope(...)` wraps a database scope with re-authentication and exposes the native connection under `??native`
    - **Document Processing**: `testReservedAttributes(...)`, `generateIndexDoc(...)`, and metadata helpers (`setMetadata`/`getMetadata`/`removeMetadata`) manage CouchDB document shape and revision metadata
 
-7. **Aggregate views**: Decorators `groupBy`, `count`, `sum`, `min`, `max`, and `distinct` describe design-document views; `generateViews(...)` and `generateViewIndexes(...)` produce the design docs and supporting indexes.
+7. **Aggregate views**: Decorators `groupBy`, `count`, `sum`, `min`, `max`, and `distinct` describe design-document views; `generateViews(...)` and `generateViewIndexes(...)` produce the design docs and supporting indexes without writing to the console.
 
 This module serves as a bridge between your application and CouchDB, abstracting away the complexities of the database while providing a type-safe, consistent API that integrates seamlessly with the rest of the Decaf.ts ecosystem.

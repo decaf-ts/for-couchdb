@@ -41,7 +41,7 @@ The Decaf CouchDB Module is a versatile persistence layer designed to provide se
 
 #### Core Components
 
-1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD plumbing, revision metadata, table-scoped document ids, error translation, statement creation, and initialization of model indexes. Its index lifecycle tracks models registered through the `registerModel` hook or `ensureIndexes(...models)`: `initialize()` indexes the union of `Adapter.models(flavour)`, `Adapter.models(alias)`, and registered models idempotently, coalescing concurrent per-model index work and settling pending promises via `settleIndexes()` before queries run. Index failures are logged per model and do not reject `initialize()`. Concrete backends such as `@decaf-ts/for-nano` and `@decaf-ts/for-pouch` extend it; you can extend it yourself for other CouchDB clients.
+1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD plumbing, revision metadata, table-scoped document ids, error translation, statement creation, and initialization of model indexes. Its index lifecycle tracks models registered through the `registerModel` hook or `ensureIndexes(...models)`: `initialize()` indexes the union of `Adapter.models(flavour)`, `Adapter.models(alias)`, and registered models idempotently, coalescing concurrent per-model index work and settling pending promises via `settleIndexes()` before queries run. Index failures are logged per model and do not reject `initialize()`. `shutdown()` awaits pending index settlement before completing adapter teardown; settlement failures there are logged and never thrown. Concrete backends such as `@decaf-ts/for-nano` and `@decaf-ts/for-pouch` extend it; you can extend it yourself for other CouchDB clients.
 
 2. **Query System**: A powerful query builder with support for CouchDB's Mango queries:
    - **CouchDBStatement**: Provides a fluent interface for building type-safe Mango queries
@@ -65,7 +65,7 @@ The Decaf CouchDB Module is a versatile persistence layer designed to provide se
    - **Connection Management**: `wrapDocumentScope(...)` wraps a database scope with re-authentication and exposes the native connection under `??native`
    - **Document Processing**: `testReservedAttributes(...)`, `generateIndexDoc(...)`, and metadata helpers (`setMetadata`/`getMetadata`/`removeMetadata`) manage CouchDB document shape and revision metadata
 
-7. **Aggregate views**: Decorators `groupBy`, `count`, `sum`, `min`, `max`, and `distinct` describe design-document views; `generateViews(...)` and `generateViewIndexes(...)` produce the design docs and supporting indexes.
+7. **Aggregate views**: Decorators `groupBy`, `count`, `sum`, `min`, `max`, and `distinct` describe design-document views; `generateViews(...)` and `generateViewIndexes(...)` produce the design docs and supporting indexes without writing to the console.
 
 This module serves as a bridge between your application and CouchDB, abstracting away the complexities of the database while providing a type-safe, consistent API that integrates seamlessly with the rest of the Decaf.ts ecosystem.
 
@@ -318,7 +318,7 @@ await adapter.initialize(); // indexes flavour, alias, and registered models ide
 
 `generateIndexes([User])` validates the generated declarations before returning: a composition that repeats the index's own field (or otherwise duplicates a field) throws `IndexError`. Use `findGeneratedIndexIssues(indexes)` to inspect duplicates without throwing, or `validateGeneratedIndexes(indexes)` to validate an existing list.
 
-Repositories register their model with the adapter automatically through `adapter.registerModel(model)`. You can also call `await adapter.ensureIndexes(User, Order)` directly to ensure specific models are indexed at any time, and `adapter.registerModel(User)` to queue indexing after initialization. `initialize()` indexes the union of models registered for the adapter's flavour, its alias, and models registered through these hooks. Index creation is idempotent and coalesced per model, and per-model failures are logged without rejecting `initialize()`. `settleIndexes()` (protected) awaits pending index work before a subclass executes a query.
+Repositories register their model with the adapter automatically through `adapter.registerModel(model)`. You can also call `await adapter.ensureIndexes(User, Order)` directly to ensure specific models are indexed at any time, and `adapter.registerModel(User)` to queue indexing after initialization. `initialize()` indexes the union of models registered for the adapter's flavour, its alias, and models registered through these hooks. Index creation is idempotent and coalesced per model, and per-model failures are logged without rejecting `initialize()`. `settleIndexes()` (protected) awaits pending index work before a subclass executes a query. `shutdown()` also awaits pending index settlement (including coalesced index work queued by `registerModel` or `ensureIndexes`) before adapter teardown; if settlement fails, the failure is logged and `shutdown()` still resolves.
 
 Use `generateIndexDoc` for a single index payload (the `order` argument is an `OrderDirection`):
 
@@ -368,7 +368,7 @@ const designDocs = generateViews([Invoice]);
 const viewIndexes = generateViewIndexes([Invoice]);
 ```
 
-View decorators accept `CouchDBViewOptions` (`name`, `ddoc`, `compositions`, `returnDocs`, `auth`, `map`, `reduce`, `value`) and aggregate options add `condition`/`value` as applicable. `groupBy` defaults `returnDocs` to `true`.
+View decorators accept `CouchDBViewOptions` (`name`, `ddoc`, `compositions`, `returnDocs`, `auth`, `map`, `reduce`, `value`) and aggregate options add `condition`/`value` as applicable. `groupBy` defaults `returnDocs` to `true`. `generateViews(...)` and `generateViewIndexes(...)` emit no console output.
 
 ## Sequences
 
