@@ -1,0 +1,785 @@
+import { it } from "@decaf-ts/for-testing";
+/* eslint-disable @typescript-eslint/no-unused-vars */
+import {
+  Adapter,
+  BaseModel,
+  column,
+  index,
+  OrderDirection,
+  pk,
+  table,
+} from "@decaf-ts/core";
+import { Model, model, ModelArg } from "@decaf-ts/decorator-validation";
+import { uses } from "@decaf-ts/decoration";
+import { CouchDBAdapter } from "../../src/adapter";
+import type { MangoQuery } from "../../src/types";
+import type { Constructor } from "@decaf-ts/decoration";
+import { IndexError } from "../../src/errors/IndexError";
+import {
+  findGeneratedIndexIssues,
+  generateIndexes,
+  validateGeneratedIndexes,
+} from "../../src/indexes/generator";
+import {
+  attachGeneratedUseIndex,
+  getEqualitySelectorFields,
+  warnScanProneMangoOperators,
+} from "../../src/query/planner";
+
+Model.setBuilder(Model.fromModel);
+
+class LifecycleTestAdapter extends CouchDBAdapter<any, any, any> {
+  constructor(
+    readonly testFlavour: string,
+    readonly testAlias: string
+  ) {
+    super({}, testFlavour, testAlias);
+  }
+
+  protected async index<M extends Model>(
+    ..._models: Constructor<M>[]
+  ): Promise<void> {
+    return;
+  }
+
+  async raw<R, D extends boolean>(
+    _rawInput: MangoQuery,
+    _docsOnly: D,
+    ..._args: any[]
+  ): Promise<any> {
+    throw new Error("not implemented");
+  }
+
+  async view<R>(
+    _ddoc: string,
+    _view: string,
+    _options: Record<string, any>,
+    ..._args: any[]
+  ): Promise<any> {
+    throw new Error("not implemented");
+  }
+
+  async create<M extends Model>(
+    _clazz: Constructor<M>,
+    _id: any,
+    _model: Record<string, any>,
+    ..._args: any[]
+  ): Promise<Record<string, any>> {
+    throw new Error("not implemented");
+  }
+
+  async read<M extends Model>(
+    _clazz: Constructor<M>,
+    _id: any,
+    ..._args: any[]
+  ): Promise<Record<string, any>> {
+    throw new Error("not implemented");
+  }
+
+  async update<M extends Model>(
+    _clazz: Constructor<M>,
+    _id: any,
+    _model: Record<string, any>,
+    ..._args: any[]
+  ): Promise<Record<string, any>> {
+    throw new Error("not implemented");
+  }
+
+  async delete<M extends Model>(
+    _clazz: Constructor<M>,
+    _id: any,
+    ..._args: any[]
+  ): Promise<Record<string, any>> {
+    throw new Error("not implemented");
+  }
+}
+
+const unique = (prefix: string) =>
+  `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+@table("malformed_duplicate_fixture")
+@model()
+class MalformedDuplicateFixture extends Model {
+  @pk()
+  id!: string;
+
+  @column()
+  @index([OrderDirection.ASC], ["status"])
+  status!: string;
+
+  constructor(arg?: ModelArg<MalformedDuplicateFixture>) {
+    super(arg);
+  }
+}
+
+@table("webhook_shaped_fixture")
+@model()
+class WebhookShapedFixture extends Model {
+  @pk()
+  id!: string;
+
+  @column()
+  @index([OrderDirection.ASC, OrderDirection.DSC], ["createdAt", "id"])
+  eventId!: string;
+
+  @column()
+  @index([OrderDirection.ASC, OrderDirection.DSC], ["createdAt", "id"])
+  topic!: string;
+
+  @column()
+  @index([OrderDirection.ASC, OrderDirection.DSC], ["nextAttemptAt"])
+  status!: string;
+
+  @column()
+  @index([OrderDirection.ASC, OrderDirection.DSC])
+  nextAttemptAt!: Date;
+
+  @column()
+  @index([OrderDirection.ASC, OrderDirection.DSC], ["createdAt", "id"])
+  active!: boolean;
+
+  @column()
+  @index([OrderDirection.ASC, OrderDirection.DSC])
+  createdAt!: Date;
+
+  constructor(arg?: ModelArg<WebhookShapedFixture>) {
+    super(arg);
+  }
+}
+
+describe("generated index validation", () => {
+  it("rejects a generated index whose own field is repeated in its composition", () => {
+    expect(() => generateIndexes([MalformedDuplicateFixture])).toThrow(
+      IndexError
+    );
+    expect(() => generateIndexes([MalformedDuplicateFixture])).toThrow(
+      /duplicate fields|repeats field/i
+    );
+  });
+
+  it("accepts fixed webhook-shaped index declarations without duplicate fields", () => {
+    const generated = generateIndexes([WebhookShapedFixture]);
+    expect(findGeneratedIndexIssues(generated)).toEqual([]);
+    expect(() => validateGeneratedIndexes(generated)).not.toThrow();
+
+    const due = generated.find((idx) =>
+      (idx.name || "").includes("status_nextAttemptAt")
+    );
+    expect(due).toBeDefined();
+    expect(due?.index.fields).toEqual([
+      "??table",
+      "status",
+      "nextAttemptAt",
+    ]);
+
+    const event = generated.find((idx) =>
+      (idx.name || "").includes("eventId_createdAt_id")
+    );
+    expect(event).toBeDefined();
+    expect(event?.index.fields).toEqual([
+      "??table",
+      "eventId",
+      "createdAt",
+      "id",
+    ]);
+  });
+
+  it("reports the repeated field through findGeneratedIndexIssues", () => {
+    const indexes = [
+      {
+        name: "custom_duplicate_index",
+        ddoc: "custom_duplicate_index",
+        type: "json",
+        index: {
+          fields: ["??table", "status", "status"],
+        },
+      },
+    ] as any;
+
+    const issues = findGeneratedIndexIssues(indexes);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toEqual({
+      index: "custom_duplicate_index",
+      field: "status",
+      fields: ["??table", "status", "status"],
+    });
+    expect(() => validateGeneratedIndexes(indexes)).toThrow(IndexError);
+  });
+
+  it("accepts valid generated declarations and object-form sort fields", () => {
+    const indexes = [
+      {
+        name: "valid_asc_index",
+        ddoc: "valid_asc_index",
+        type: "json",
+        index: {
+          fields: [
+            { "??table": OrderDirection.ASC },
+            { status: OrderDirection.ASC },
+          ],
+        },
+      },
+    ] as any;
+
+    expect(findGeneratedIndexIssues(indexes)).toEqual([]);
+    expect(() => validateGeneratedIndexes(indexes)).not.toThrow();
+  });
+});
+
+describe("query planner $in resolution and warning dedupe", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function mockMetadata(
+    name: string,
+    tableName: string,
+    indexes: Record<string, any>
+  ) {
+    class QueryModel extends BaseModel {}
+    Object.defineProperty(QueryModel, "name", { value: name });
+    jest.spyOn(Model, "tableName").mockReturnValue(tableName);
+    jest.spyOn(Model, "indexes").mockReturnValue(indexes as any);
+    jest.spyOn(Model, "defaultQueryAttributes").mockReturnValue([] as any);
+    return QueryModel as unknown as Constructor<BaseModel>;
+  }
+
+  it("rejects the CouchDB-invalid $in composite and selects the nextAttemptAt self-index", () => {
+    const model = mockMetadata(
+      unique("PlannerInModel"),
+      "webhook_deliveries",
+      {
+        status: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: ["nextAttemptAt"],
+          },
+        },
+        nextAttemptAt: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: [],
+          },
+        },
+      }
+    );
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_deliveries",
+        status: { $in: ["pending", "failed"] },
+        nextAttemptAt: { $lte: new Date() },
+      },
+      sort: [{ nextAttemptAt: OrderDirection.ASC }],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(Array.from(getEqualitySelectorFields(query.selector))).toEqual(
+      expect.arrayContaining(["status"])
+    );
+    expect(query.use_index).toEqual([
+      "webhook_deliveries_nextAttemptAt_asc_index",
+      "webhook_deliveries_nextAttemptAt_asc_index",
+    ]);
+    expect(log.warn).not.toHaveBeenCalled();
+
+    warnScanProneMangoOperators(query.selector, log);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("attaches no use_index and logs no warning when only the CouchDB-invalid $in composite exists", () => {
+    const model = mockMetadata(
+      unique("PlannerInCompositeModel"),
+      "webhook_deliveries",
+      {
+        status: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: ["nextAttemptAt"],
+          },
+        },
+      }
+    );
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_deliveries",
+        status: { $in: ["pending", "failed"] },
+        nextAttemptAt: { $lte: new Date() },
+      },
+      sort: [{ nextAttemptAt: OrderDirection.ASC }],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(Array.from(getEqualitySelectorFields(query.selector))).toEqual(
+      expect.arrayContaining(["status"])
+    );
+    expect(query.use_index).toBeUndefined();
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("keeps $in equality-like scoring for a self-index on the $in field", () => {
+    const model = mockMetadata(
+      unique("PlannerInSelfModel"),
+      "webhook_deliveries",
+      {
+        status: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: [],
+          },
+        },
+      }
+    );
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_deliveries",
+        status: { $in: ["pending", "failed"] },
+      },
+      sort: [{ status: OrderDirection.ASC }],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(Array.from(getEqualitySelectorFields(query.selector))).toEqual(
+      expect.arrayContaining(["status"])
+    );
+    expect(query.use_index).toEqual([
+      "webhook_deliveries_status_asc_index",
+      "webhook_deliveries_status_asc_index",
+    ]);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("rejects the trailing id composite for event topic fallback and selects the createdAt self-index", () => {
+    const model = mockMetadata(unique("PlannerEventModel"), "webhook_events", {
+      topic: {
+        index: {
+          directions: [OrderDirection.ASC, OrderDirection.DSC],
+          compositions: ["createdAt", "id"],
+        },
+      },
+      createdAt: {
+        index: {
+          directions: [OrderDirection.ASC, OrderDirection.DSC],
+          compositions: [],
+        },
+      },
+    });
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_events",
+        topic: "test.created",
+      },
+      sort: [{ createdAt: OrderDirection.DSC }],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(query.use_index).toEqual([
+      "webhook_events_createdAt_desc_index",
+      "webhook_events_createdAt_desc_index",
+    ]);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("selects the topic/createdAt/id composite when the sort includes trailing id", () => {
+    const model = mockMetadata(
+      unique("PlannerEventSortModel"),
+      "webhook_events",
+      {
+        topic: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: ["createdAt", "id"],
+          },
+        },
+        createdAt: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: [],
+          },
+        },
+      }
+    );
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_events",
+        topic: "test.created",
+      },
+      sort: [
+        { createdAt: OrderDirection.DSC },
+        { id: OrderDirection.DSC },
+      ],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(query.use_index).toEqual([
+      "webhook_events_topic_createdAt_id_desc_index",
+      "webhook_events_topic_createdAt_id_desc_index",
+    ]);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("rejects a non-contiguous sort segment on a composite index", () => {
+    const model = mockMetadata(
+      unique("PlannerNonContiguousModel"),
+      "webhook_deliveries",
+      {
+        topic: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: ["createdAt", "id"],
+          },
+        },
+        createdAt: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: [],
+          },
+        },
+      }
+    );
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_deliveries",
+        topic: "test.created",
+      },
+      sort: [
+        { topic: OrderDirection.ASC },
+        { id: OrderDirection.ASC },
+      ],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(query.use_index).toBeUndefined();
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("accepts a trailing candidate field constrained by $in", () => {
+    const model = mockMetadata(
+      unique("PlannerTrailingInModel"),
+      "webhook_events",
+      {
+        topic: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: ["createdAt", "id"],
+          },
+        },
+        createdAt: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: [],
+          },
+        },
+      }
+    );
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_events",
+        topic: "test.created",
+        id: { $in: ["event-1", "event-2"] },
+      },
+      sort: [{ createdAt: OrderDirection.DSC }],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(query.use_index).toEqual([
+      "webhook_events_topic_createdAt_id_desc_index",
+      "webhook_events_topic_createdAt_id_desc_index",
+    ]);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("accepts a trailing candidate field constrained by a range", () => {
+    const model = mockMetadata(
+      unique("PlannerTrailingRangeModel"),
+      "webhook_events",
+      {
+        topic: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: ["createdAt", "id"],
+          },
+        },
+        createdAt: {
+          index: {
+            directions: [OrderDirection.ASC, OrderDirection.DSC],
+            compositions: [],
+          },
+        },
+      }
+    );
+
+    const query: MangoQuery = {
+      selector: {
+        "??table": "webhook_events",
+        topic: "test.created",
+        id: { $gte: "event-a" },
+      },
+      sort: [{ createdAt: OrderDirection.DSC }],
+      limit: 10,
+    };
+
+    const log = { debug: jest.fn(), warn: jest.fn() };
+    attachGeneratedUseIndex(model, query, log, {
+      forceNamedIndexes: true,
+    });
+
+    expect(query.use_index).toEqual([
+      "webhook_events_topic_createdAt_id_desc_index",
+      "webhook_events_topic_createdAt_id_desc_index",
+    ]);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("dedupes the unattachable $or warning per query shape", () => {
+    const model = mockMetadata(unique("PlannerOrModel"), "or_table", {});
+    const suffix = unique("or");
+    const query: MangoQuery = {
+      selector: {
+        $or: [{ name: `a-${suffix}` }, { name: `b-${suffix}` }],
+      },
+    };
+    const log = { debug: jest.fn(), warn: jest.fn() };
+
+    attachGeneratedUseIndex(model, query, log, { forceNamedIndexes: true });
+    attachGeneratedUseIndex(model, query, log, { forceNamedIndexes: true });
+
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0][0]).toContain("$or/$nor");
+  });
+
+  it("dedupes the unattachable $nor warning per query shape", () => {
+    const model = mockMetadata(unique("PlannerNorModel"), "nor_table", {});
+    const suffix = unique("nor");
+    const query: MangoQuery = {
+      selector: {
+        $nor: [{ name: `a-${suffix}` }, { name: `b-${suffix}` }],
+      },
+    };
+    const log = { debug: jest.fn(), warn: jest.fn() };
+
+    attachGeneratedUseIndex(model, query, log, { forceNamedIndexes: true });
+    attachGeneratedUseIndex(model, query, log, { forceNamedIndexes: true });
+
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0][0]).toContain("$or/$nor");
+  });
+
+  it("dedupes scan-prone operator warnings and ignores $in", () => {
+    const suffix = unique("scan");
+    const log = { warn: jest.fn() };
+    const scanProne = {
+      "??table": "assets",
+      name: { $regex: `^scan-${suffix}` },
+    };
+
+    warnScanProneMangoOperators(scanProne, log);
+    warnScanProneMangoOperators(scanProne, log);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0][0]).toContain("$regex");
+
+    log.warn.mockClear();
+    warnScanProneMangoOperators(
+      {
+        "??table": "assets",
+        status: { $in: [`in-${suffix}`, `in2-${suffix}`] },
+      },
+      log
+    );
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+});
+
+describe("CouchDBAdapter index lifecycle", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function lifecycleAdapter() {
+    const flavour = unique("lifecycle-flavour");
+    const alias = unique("lifecycle-alias");
+    const adapter = new LifecycleTestAdapter(flavour, alias);
+    const indexSpy = jest.fn(async () => undefined);
+    (adapter as any).index = indexSpy;
+    return { adapter, flavour, alias, indexSpy };
+  }
+
+  function indexedModels(indexSpy: jest.Mock): Set<unknown> {
+    const models = new Set<unknown>();
+    indexSpy.mock.calls.forEach((call) => {
+      call.forEach((arg) => {
+        if (arg) models.add(arg);
+      });
+    });
+    return models;
+  }
+
+  it("indexes the union of flavour, alias, and registered models on initialize", async () => {
+    const { adapter, flavour, alias, indexSpy } = lifecycleAdapter();
+
+    @uses(flavour)
+    @model()
+    class FlavourLifecycleModel extends Model {
+      constructor(arg?: ModelArg<FlavourLifecycleModel>) {
+        super(arg);
+      }
+    }
+    @uses(alias)
+    @model()
+    class AliasLifecycleModel extends Model {
+      constructor(arg?: ModelArg<AliasLifecycleModel>) {
+        super(arg);
+      }
+    }
+    class RegisteredLifecycleModel extends Model {
+      constructor(arg?: ModelArg<RegisteredLifecycleModel>) {
+        super(arg);
+      }
+    }
+
+    adapter.registerModel(RegisteredLifecycleModel as any);
+    expect(indexSpy).not.toHaveBeenCalled();
+
+    await adapter.initialize();
+
+    const indexed = indexedModels(indexSpy);
+    expect(indexed.has(FlavourLifecycleModel)).toBe(true);
+    expect(indexed.has(AliasLifecycleModel)).toBe(true);
+    expect(indexed.has(RegisteredLifecycleModel)).toBe(true);
+    expect(indexSpy).toHaveBeenCalledTimes(3);
+    Adapter.unregister(alias);
+  });
+
+  it("is idempotent across repeated initialize calls and only indexes the missing model", async () => {
+    const { adapter, alias, indexSpy } = lifecycleAdapter();
+
+    class FirstLifecycleModel extends Model {
+      constructor(arg?: ModelArg<FirstLifecycleModel>) {
+        super(arg);
+      }
+    }
+    class LaterLifecycleModel extends Model {
+      constructor(arg?: ModelArg<LaterLifecycleModel>) {
+        super(arg);
+      }
+    }
+
+    adapter.registerModel(FirstLifecycleModel as any);
+    await adapter.initialize();
+    expect(indexSpy).toHaveBeenCalledTimes(1);
+
+    await expect(adapter.initialize()).resolves.toBeUndefined();
+    expect(indexSpy).toHaveBeenCalledTimes(1);
+
+    adapter.registerModel(LaterLifecycleModel as any);
+    await (adapter as any).settleIndexes();
+    expect(indexedModels(indexSpy).has(LaterLifecycleModel)).toBe(true);
+    expect(indexSpy).toHaveBeenCalledTimes(2);
+
+    adapter.registerModel(LaterLifecycleModel as any);
+    await (adapter as any).settleIndexes();
+    expect(indexSpy).toHaveBeenCalledTimes(2);
+    Adapter.unregister(alias);
+  });
+
+  it("coalesces concurrent ensureIndexes calls for the same model", async () => {
+    const { adapter, alias, indexSpy } = lifecycleAdapter();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    indexSpy.mockImplementation(async () => pending);
+
+    class CoalescedLifecycleModel extends Model {
+      constructor(arg?: ModelArg<CoalescedLifecycleModel>) {
+        super(arg);
+      }
+    }
+
+    const first = adapter.ensureIndexes(CoalescedLifecycleModel as any);
+    const second = adapter.ensureIndexes(CoalescedLifecycleModel as any);
+
+    expect(indexSpy).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([first, second]);
+    expect(indexSpy).toHaveBeenCalledTimes(1);
+    Adapter.unregister(alias);
+  });
+
+  it("logs per-model index failures without rejecting initialize", async () => {
+    const { adapter, alias, indexSpy } = lifecycleAdapter();
+    class FailingLifecycleModel extends Model {
+      constructor(arg?: ModelArg<FailingLifecycleModel>) {
+        super(arg);
+      }
+    }
+    class HealthyLifecycleModel extends Model {
+      constructor(arg?: ModelArg<HealthyLifecycleModel>) {
+        super(arg);
+      }
+    }
+    indexSpy.mockImplementation(async (model: any) => {
+      if (model === FailingLifecycleModel) {
+        throw new Error("index boom");
+      }
+    });
+    const logger = (adapter as any).log;
+    const errorSpy = jest
+      .spyOn(logger, "error")
+      .mockImplementation(() => logger);
+
+    adapter.registerModel(FailingLifecycleModel as any);
+    adapter.registerModel(HealthyLifecycleModel as any);
+
+    await expect(adapter.initialize()).resolves.toBeUndefined();
+    expect(indexedModels(indexSpy).has(HealthyLifecycleModel)).toBe(true);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("FailingLifecycleModel")
+    );
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("index boom")
+    );
+    Adapter.unregister(alias);
+  });
+});

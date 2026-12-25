@@ -12,15 +12,18 @@ export function nextLexicographicString(value: string): string {
     return chars.join("");
   }
   const chars = Array.from(value);
-  for (let i = chars.length - 1; i >= 0; i -= 1) {
-    const code = chars[i].codePointAt(0);
-    if (code === undefined) continue;
-    if (code < 0x10ffff) {
-      chars[i] = String.fromCodePoint(code + 1);
-      return chars.slice(0, i + 1).join("");
-    }
+  const last = chars[chars.length - 1];
+  const code = last.codePointAt(0);
+  const canIncrementWithinClass =
+    code !== undefined &&
+    ((code >= 0x30 && code <= 0x38) ||
+      (code >= 0x41 && code <= 0x59) ||
+      (code >= 0x61 && code <= 0x79));
+  if (canIncrementWithinClass) {
+    chars[chars.length - 1] = String.fromCodePoint(code + 1);
+    return chars.join("");
   }
-  return `${value}\u0000`;
+  return `${value}\uffff`;
 }
 
 export function prefixRange(prefix: string) {

@@ -215,7 +215,7 @@ const projected = await adapter
   .execute<Array<Pick<User, "email" | "firstName">>>();
 ```
 
-By default statements try to attach a generated `use_index` hint when model metadata can satisfy the query. Pass `{ forceNamedIndexes: false }` to `adapter.Statement(...)` to let CouchDB choose, or use `requireGeneratedUseIndex(...)` when a query must fail if no matching generated index exists. A planner failure throws `IndexPlanningError` with the index declaration to add.
+By default statements try to attach a generated `use_index` hint when model metadata can satisfy the query. The planner only keeps candidates CouchDB can legally use for the query shape: every index field must be constrained by the selector; fields before the first sort field must be strict equality (a direct value or `$eq`, not `$in`); sort fields must be contiguous in index order; and any trailing fields must be constrained by equality, `$in`, or a range operator. Unusable candidates are skipped, so the due-delivery query below selects the `nextAttemptAt` self-index rather than the `status`/`nextAttemptAt` composite, a topic query sorted only by `createdAt` selects the `createdAt` self-index, and adding `id` to that sort selects the `topic`/`createdAt`/`id` composite. `$in` conditions are treated as equality-like for scoring remaining candidates and are not scan-prone. When only an unusable candidate exists, no `use_index` is attached and no warning is logged; pass `{ forceNamedIndexes: false }` to `adapter.Statement(...)` to let CouchDB choose, or use `requireGeneratedUseIndex(...)` when a query must fail if no matching generated index exists. A planner failure throws `IndexPlanningError` with the index declaration to add. When a selector uses `$or`/`$nor` and no generated named index can be attached, the planner logs one warning per model/redacted selector/sort shape suggesting per-branch equality or range queries with matching `@index` declarations; scan-prone operator warnings are likewise logged once per redacted selector shape. Dedup keys use redacted selector shapes (literal leaves replaced by type tags such as `<string>` and `<number>`, never the selector values), and the planner's dedup sets are bounded at `MAX_WARNING_DEDUP_KEYS` (1000) with oldest-key eviction — so "once per shape" holds only while that shape remains retained.
 
 ## Pagination
 
@@ -240,9 +240,13 @@ Random access to a later page requires the bookmark from an earlier page (or an 
 ```ts
 import { generateIndexes } from "@decaf-ts/for-couchdb";
 
-const indexes = generateIndexes([User]);
-await adapter.initialize(); // runs the adapter's protected index() for all managed models
+const indexes = generateIndexes([User]); // throws IndexError if a generated index repeats a field
+await adapter.initialize(); // indexes flavour, alias, and registered models idempotently
 ```
+
+`generateIndexes([User])` validates the generated declarations before returning: a composition that repeats the index's own field (or otherwise duplicates a field) throws `IndexError`. Use `findGeneratedIndexIssues(indexes)` to inspect duplicates without throwing, or `validateGeneratedIndexes(indexes)` to validate an existing list.
+
+Repositories register their model with the adapter automatically through `adapter.registerModel(model)`. You can also call `await adapter.ensureIndexes(User, Order)` directly to ensure specific models are indexed at any time, and `adapter.registerModel(User)` to queue indexing after initialization. `initialize()` indexes the union of models registered for the adapter's flavour, its alias, and models registered through these hooks. Index creation is idempotent and coalesced per model, and per-model failures are logged without rejecting `initialize()`. `settleIndexes()` (protected) awaits pending index work before a subclass executes a query.
 
 Use `generateIndexDoc` for a single index payload (the `order` argument is an `OrderDirection`):
 
@@ -354,6 +358,40 @@ const docs = await adapter.raw(rawQuery, true); // docsOnly = true
 const full = await adapter.raw(rawQuery, false); // full Mango response
 ```
 
+## Warning redaction and deduplication
+
+Planner and `raw()` warnings never log selector literal values. Dedup keys and logged query details use a redacted selector shape where literal leaves are replaced by type tags (`<string>`, `<number>`, `<boolean>`, `<null>`, `<date>`, `<regexp>`, `<bigint>`, and `<circular>`/`<max-depth>`/`<truncated>` placeholders for pathological input). Dedup sets are bounded (`BoundedWarningDedupSet`, default capacity `MAX_WARNING_DEDUP_KEYS = 1000`); inserting a new key when full evicts the oldest key, so a repeated shape warns again only after 1000 other distinct shapes evict it.
+
+The redaction helpers are exported from `@decaf-ts/for-couchdb` (via `src/query/redact.ts` and `src/query/index.ts`):
+
+```ts
+import {
+  MAX_WARNING_DEDUP_KEYS,
+  BoundedWarningDedupSet,
+  redactSelectorShape,
+  safeJsonStringify,
+  buildRedactedMangoWarningDetails,
+  CouchDBKeys,
+} from "@decaf-ts/for-couchdb";
+
+const seen = new BoundedWarningDedupSet(MAX_WARNING_DEDUP_KEYS);
+seen.track("shape-key"); // true on first sighting; false for a duplicate (refreshes recency, evicts oldest when full)
+
+redactSelectorShape({ age: { $gt: 18 }, name: "Doe" });
+// → { age: { $gt: "<number>" }, name: "<string>" }
+
+safeJsonStringify({ amount: 10n }); // '{"amount":"<bigint>"}'; returns "<unserializable>" instead of throwing
+
+const { details, key } = buildRedactedMangoWarningDetails(
+  {
+    selector: { [CouchDBKeys.TABLE]: "users", age: { $gt: 25 } },
+    limit: 20,
+  },
+  "No matching index found"
+);
+// details.selector is redacted; key is the stable serialized dedup key
+```
+
 ## Utility functions
 
 ```ts
@@ -373,7 +411,9 @@ testReservedAttributes("_rev"); // truthy: leading underscore is reserved
 
 ## FAQ / Known Issues
 
-- **Why does my query throw `IndexPlanningError`?** The planner requires a generated index matching the selector/sort. Add `@index(...)` (or a default query attribute) to the model, or pass `{ forceNamedIndexes: false }` to `Statement` to allow a full scan.
+- **Why does my query throw `IndexPlanningError`?** The planner requires a generated index matching the selector/sort. Add `@index(...)` (or a default query attribute) to the model, or pass `{ forceNamedIndexes: false }` to `Statement` to allow a full scan. `$in` conditions count as equality-like for candidate scoring, but `$or`/`$nor` selectors cannot attach a generated named index and log an actionable warning instead; split them into per-branch queries.
+- **Why can the same query shape warn again after being logged once?** Planner and `raw()` warning dedup is bounded: keys are redacted selector/query shapes retained in a `BoundedWarningDedupSet` of at most `MAX_WARNING_DEDUP_KEYS` (1000) entries with oldest-key eviction. A shape warns once while retained, but after 1000 other distinct shapes evict it, that shape logs again. Dedup keys replace selector literals with type tags (`<string>`, `<number>`, …), so selector values are never written to logs.
+- **Why does `generateIndexes` throw `IndexError`?** A generated index repeats a field (for example an `@index` composition that also lists the decorated property). Remove the duplicate field from the composition so the composite starts after its own field.
 - **`CouchDBSequence` does not exist.** Use `adapter.Sequence(...)`; sequence state is stored via core's `SequenceModel`.
 - **`generateIndexName` signature:** package export takes `(nameParts: string[], direction?, compositions?, separator?)`; `generateIndexDoc` takes `(attribute, tableName, compositions?, order?, separator?)`.
 - **Importing errors:** `ConflictError`/`NotFoundError`/`ConnectionError`/`InternalError` come from `@decaf-ts/db-decorators` (or `@decaf-ts/core` for `ConnectionError`), not `@decaf-ts/for-couchdb`. Only index errors come from `for-couchdb`.

@@ -2,7 +2,7 @@
 
 # Decaf CouchDB Module
 
-A TypeScript adapter for CouchDB database operations, providing a seamless integration with the Decaf.ts framework. This module offers a comprehensive set of tools for working with CouchDB databases, including support for Mango queries, document operations, sequence management, and indexing capabilities.
+A TypeScript adapter for CouchDB database operations, providing a seamless integration with the Decaf.ts framework. This module offers a comprehensive set of tools for working with CouchDB databases, including support for Mango queries, document operations, index generation, and aggregate views.
 
 > Release docs refreshed on 2025-11-26. See [workdocs/reports/RELEASE_NOTES.md](./workdocs/reports/RELEASE_NOTES.md) for ticket summaries.
 
@@ -41,147 +41,169 @@ The Decaf CouchDB Module is a versatile persistence layer designed to provide se
 
 #### Core Components
 
-1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD operations, sequence management, and error handling. Developers can extend this class to create custom adapters tailored to their specific needs.
+1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD plumbing, revision metadata, table-scoped document ids, error translation, statement creation, and initialization of model indexes. Its index lifecycle tracks models registered through the `registerModel` hook or `ensureIndexes(...models)`: `initialize()` indexes the union of `Adapter.models(flavour)`, `Adapter.models(alias)`, and registered models idempotently, coalescing concurrent per-model index work and settling pending promises via `settleIndexes()` before queries run. Index failures are logged per model and do not reject `initialize()`. Concrete backends such as `@decaf-ts/for-nano` and `@decaf-ts/for-pouch` extend it; you can extend it yourself for other CouchDB clients.
 
 2. **Query System**: A powerful query builder with support for CouchDB's Mango queries:
    - **CouchDBStatement**: Provides a fluent interface for building type-safe Mango queries
    - **CouchDBPaginator**: Implements pagination for query results using CouchDB's bookmark system
+   - **Index planner**: Attaches generated `use_index` hints or throws `IndexPlanningError` when a query cannot be served safely. Candidates are filtered to those CouchDB can legally use: every index field must be constrained by the selector; fields before the first sort field must be strict equality (a direct value or `$eq`, not `$in`); sort fields must appear contiguously in index order; and trailing fields must be constrained by equality, `$in`, or a range operator. Invalid candidates are skipped, so due-delivery `status $in [...] AND nextAttemptAt <= now` sorted by `nextAttemptAt` selects the `nextAttemptAt` self-index rather than `[status, nextAttemptAt]`, and a `createdAt`-only sort selects the `createdAt` self-index. `$in` is treated as equality-like when scoring remaining candidates and is not scan-prone. `$or`/`$nor` selectors that cannot use a generated named index emit an actionable warning deduplicated per model/redacted selector/sort shape, and scan-prone operator warnings are deduplicated per redacted selector shape: dedup keys use redacted selector shapes (literal leaves replaced by type tags such as `<string>` and `<number>`) so selector literals are never written to warning logs, and the dedup sets are bounded (`BoundedWarningDedupSet`, `MAX_WARNING_DEDUP_KEYS = 1000`, oldest-key eviction when full), so a shape can warn again once 1000 other distinct shapes evict it. When no valid candidate exists, no `use_index` is attached (strict mode still throws `IndexPlanningError`).
    - **Operator Translation**: Converts Decaf.ts core operators to CouchDB Mango operators
+   - **Warning Redaction and Deduplication**: `redactSelectorShape(...)` reduces a Mango selector to a value-free structural shape, replacing literal leaves with type tags (`<string>`, `<number>`, `<boolean>`, `<null>`, `<date>`, `<regexp>`, `<bigint>`, plus `<circular>`/`<max-depth>`/`<truncated>` placeholders for pathological input) while preserving object keys and array structure. `buildRedactedMangoWarningDetails(...)` builds the redacted `{ warning, selector, sort, use_index, fields, limit, skip }` details and stable dedup key used by Nano/Pouch `raw()` warnings; `safeJsonStringify(...)` serializes without throwing (`<bigint>` placeholder, `<unserializable>` on failure). `BoundedWarningDedupSet` tracks recently seen keys up to a limit (default `MAX_WARNING_DEDUP_KEYS = 1000`, refreshing recency on repeats and evicting the oldest key when full) so warning dedup stays memory-bounded. All five are exported from the package root (`src/query/redact.ts`, re-exported via `src/query/index.ts`).
 
 3. **Indexing**: Tools for creating and managing CouchDB indexes:
-   - **Index Generation**: Automatically generates appropriate index configurations based on model metadata
+   - **Index Generation**: Automatically generates appropriate index configurations based on model metadata and validates them with `validateGeneratedIndexes(...)`. `generateIndexes(...)` throws `IndexError` when an index repeats a field; `findGeneratedIndexIssues(...)` reports the offending index, field, and field list without throwing.
    - **Index Management**: Utilities for creating and maintaining indexes
 
-4. **Sequence Management**: A robust system for generating sequential IDs:
-   - **CouchDBSequence**: Implements the Sequence interface for CouchDB
-   - **Sequence Model**: Provides a data model for storing sequence information
+4. **Sequence support**: `for-couchdb` does not ship a dedicated `CouchDBSequence` class. `adapter.Sequence(...)` uses core's repository-backed `Sequence` implementation, which stores sequence state as documents in the backend database.
 
 5. **Error Handling**: Specialized error types and utilities for handling CouchDB-specific errors:
-   - **Error Translation**: Converts CouchDB error codes and messages to appropriate Decaf.ts error types
-   - **IndexError**: Specialized error for index-related issues
+   - **Error Translation**: `adapter.parseError(...)` converts CouchDB error codes and messages to Decaf.ts error types (`ConflictError`, `NotFoundError`, `ConnectionError`, `IndexError`, `InternalError`)
+   - **IndexError / IndexPlanningError**: Specialized errors for index creation and Mango index planning failures
 
 6. **Utilities**: Helper functions for common CouchDB operations:
-   - **Authentication**: Functions for handling CouchDB authentication
-   - **Connection Management**: Utilities for managing database connections
-   - **Document Processing**: Tools for processing CouchDB documents
+   - **Authentication**: `reAuth(...)` refreshes CouchDB authentication
+   - **Connection Management**: `wrapDocumentScope(...)` wraps a database scope with re-authentication and exposes the native connection under `??native`
+   - **Document Processing**: `testReservedAttributes(...)`, `generateIndexDoc(...)`, and metadata helpers (`setMetadata`/`getMetadata`/`removeMetadata`) manage CouchDB document shape and revision metadata
+
+7. **Aggregate views**: Decorators `groupBy`, `count`, `sum`, `min`, `max`, and `distinct` describe design-document views; `generateViews(...)` and `generateViewIndexes(...)` produce the design docs and supporting indexes.
 
 This module serves as a bridge between your application and CouchDB, abstracting away the complexities of the database while providing a type-safe, consistent API that integrates seamlessly with the rest of the Decaf.ts ecosystem.
 
 
 ### How to Use
 
-- [Initial Setup](./workdocs/tutorials/For%20Developers.md#_initial-setup_)
-- [Installation](./workdocs/tutorials/For%20Developers.md#installation)
+This guide covers the public API of `@decaf-ts/for-couchdb`. Concrete adapters are provided by `@decaf-ts/for-nano` (nano client) and `@decaf-ts/for-pouch` (PouchDB), or you can implement your own subclass of `CouchDBAdapter`.
 
-## Creating a CouchDB Adapter
+Prerequisites:
 
-To use the CouchDB module, you need to create a concrete implementation of the CouchDBAdapter class:
+- A CouchDB-compatible database (or a client library you pass to your adapter subclass).
+- Install: `npm i @decaf-ts/for-couchdb @decaf-ts/core @decaf-ts/decorator-validation @decaf-ts/db-decorators @decaf-ts/decoration`
 
-```typescript
-import { CouchDBAdapter } from '@decaf-ts/for-couchdb';
-import { Constructor, Model } from '@decaf-ts/decorator-validation';
-import { MangoQuery } from '@decaf-ts/for-couchdb';
-import { generateIndexes } from '@decaf-ts/for-couchdb';
-import * as nano from 'nano';
+## Creating a concrete CouchDB adapter
 
-// Define your scope, flags, and context types
-interface MyScope {
-  config: {
-    couchdb: {
-      url: string;
-      username: string;
-      password: string;
-      database: string;
-    }
-  }
-}
+Extend `CouchDBAdapter<CONF, CONN, C>` where `C` is a `Context` type. Implement the abstract `index`, `raw`, `view`, `create`, `read`, `update`, and `delete` methods. The base class supplies `Statement`, `Paginator`, `initialize`, `assignMetadata`, `generateId`, `isReserved`, and `parseError`.
 
-class MyCouchDBAdapter extends CouchDBAdapter<MyScope, MyFlags, MyContext> {
+```ts
+import {
+  CouchDBAdapter,
+  CouchDBFlags,
+  generateIndexes,
+  wrapDocumentScope,
+  type MangoQuery,
+  type ViewResponse,
+} from "@decaf-ts/for-couchdb";
+import { Context } from "@decaf-ts/core";
+import { Constructor } from "@decaf-ts/decoration";
+import { Model } from "@decaf-ts/decorator-validation";
+import * as nano from "nano";
+
+type MyContext = Context<CouchDBFlags>;
+
+class MyCouchDBAdapter extends CouchDBAdapter<any, any, MyContext> {
   private db: any;
 
-  constructor(scope: MyScope) {
-    super(scope, 'my-couchdb', 'my-alias');
-
-    // Initialize connection to CouchDB
-    const { url, username, password, database } = scope.config.couchdb;
-    const connection = nano(url);
+  constructor(scope: any, alias?: string) {
+    super(scope, "my-couchdb", alias);
+    const { url, username, password, database } = scope;
+    const connection = nano.nano(url);
     this.db = wrapDocumentScope(connection, database, username, password);
   }
 
-  // Implement abstract methods
-  async index<M extends Model>(...models: Constructor<M>[]): Promise<void> {
-    const indexes = generateIndexes(models);
-    for (const index of indexes) {
-      try {
-        await this.db.createIndex(index);
-      } catch (error) {
-        throw this.parseError(error);
-      }
+  protected async index<M extends Model>(...models: Constructor<M>[]): Promise<void> {
+    for (const index of generateIndexes(models)) {
+      await this.db.createIndex(index);
     }
   }
 
-  async raw<R>(rawInput: MangoQuery, docsOnly: boolean): Promise<R> {
+  async raw<R, D extends boolean>(rawInput: MangoQuery, docsOnly: D): Promise<any> {
     try {
       const result = await this.db.find(rawInput);
       return docsOnly ? result.docs : result;
-    } catch (error) {
+    } catch (error: any) {
       throw this.parseError(error);
     }
   }
 
-  async create(tableName: string, id: string | number, model: Record<string, any>, ...args: any[]): Promise<Record<string, any>> {
+  async view<R>(
+    ddoc: string,
+    view: string,
+    options: Record<string, any>
+  ): Promise<ViewResponse<R>> {
     try {
-      const result = await this.db.insert(model);
-      return this.assignMetadata(model, result.rev);
-    } catch (error) {
+      return await this.db.view(ddoc, view, options);
+    } catch (error: any) {
       throw this.parseError(error);
     }
   }
 
-  async read(tableName: string, id: string | number, ...args: any[]): Promise<Record<string, any>> {
+  async create<M extends Model>(
+    clazz: Constructor<M>,
+    id: string | number,
+    model: Record<string, any>
+  ): Promise<Record<string, any>> {
     try {
-      const docId = this.generateId(tableName, id);
-      const doc = await this.db.get(docId);
+      const doc = { ...model, _id: this.generateId(Model.tableName(clazz), id) };
+      const result = await this.db.insert(doc);
+      return this.assignMetadata(doc, result.rev);
+    } catch (error: any) {
+      throw this.parseError(error);
+    }
+  }
+
+  async read<M extends Model>(
+    clazz: Constructor<M>,
+    id: string | number
+  ): Promise<Record<string, any>> {
+    try {
+      const doc = await this.db.get(this.generateId(Model.tableName(clazz), id));
       return this.assignMetadata(doc, doc._rev);
-    } catch (error) {
+    } catch (error: any) {
       throw this.parseError(error);
     }
   }
 
-  async update(tableName: string, id: string | number, model: Record<string, any>, ...args: any[]): Promise<Record<string, any>> {
+  async update<M extends Model>(
+    clazz: Constructor<M>,
+    id: string | number,
+    model: Record<string, any>
+  ): Promise<Record<string, any>> {
     try {
       const result = await this.db.insert(model);
       return this.assignMetadata(model, result.rev);
-    } catch (error) {
+    } catch (error: any) {
       throw this.parseError(error);
     }
   }
 
-  async delete(tableName: string, id: string | number, ...args: any[]): Promise<Record<string, any>> {
+  async delete<M extends Model>(
+    clazz: Constructor<M>,
+    id: string | number
+  ): Promise<Record<string, any>> {
     try {
-      const docId = this.generateId(tableName, id);
+      const docId = this.generateId(Model.tableName(clazz), id);
       const doc = await this.db.get(docId);
-      const result = await this.db.destroy(docId, doc._rev);
+      await this.db.destroy(docId, doc._rev);
       return { id, _deleted: true };
-    } catch (error) {
+    } catch (error: any) {
       throw this.parseError(error);
     }
   }
 }
 ```
 
-## Defining Models
+## Defining models
 
-Define your data models using the decorators from Decaf.ts:
+Use decaf-ts decorators. `@uses(...)` is exported from `@decaf-ts/decoration`; table/model/metadata decorators come from `@decaf-ts/core` and `@decaf-ts/decorator-validation`.
 
-```typescript
-import { model, required, validate } from '@decaf-ts/decorator-validation';
-import { BaseModel, pk, index, table } from '@decaf-ts/core';
+```ts
+import { model } from "@decaf-ts/decorator-validation";
+import { required } from "@decaf-ts/decorator-validation";
+import { BaseModel, pk, index, table } from "@decaf-ts/core";
 
-@table('users')
+@table("users")
 @model()
 export class User extends BaseModel {
-  @pk()
+  @pk({ type: "String", generated: false })
   id!: string;
 
   @required()
@@ -203,218 +225,272 @@ export class User extends BaseModel {
 }
 ```
 
-## Creating a Repository
+## Repository CRUD
 
-Create a repository for your model:
+`CouchDBRepository` preserves CouchDB revision metadata on models after create/read/update/delete and bulk operations. Resolve it through `Repository.forModel` after constructing/registering an adapter.
 
-```typescript
-import { Repository } from '@decaf-ts/core';
-import { CouchDBRepository } from '@decaf-ts/for-couchdb';
-import { User } from './models/User';
-import { MyCouchDBAdapter } from './adapters/MyCouchDBAdapter';
+```ts
+import { Repository } from "@decaf-ts/core";
+import { CouchDBRepository } from "@decaf-ts/for-couchdb";
 
-// Get the adapter instance
-const adapter = new MyCouchDBAdapter(myScope);
+const repo = Repository.forModel(User) as CouchDBRepository<User, MyCouchDBAdapter>;
 
-// Create a repository for the User model
-const userRepository: CouchDBRepository<User, MyScope, MyFlags, MyContext> = 
-  Repository.forModel(User, adapter.flavour);
-```
-
-## Basic CRUD Operations
-
-Perform basic CRUD operations:
-
-```typescript
-// Create a new user
-const newUser = new User({
-  id: '123',
-  email: 'john.doe@example.com',
-  firstName: 'John',
-  lastName: 'Doe',
-  age: 30
-});
-
-// Create
-const createdUser = await userRepository.create(newUser);
-
-// Read
-const user = await userRepository.read('123');
-
-// Update
+const created = await repo.create(
+  new User({ id: "123", email: "john@example.com", firstName: "John", lastName: "Doe", age: 30 })
+);
+const user = await repo.read(created.id);
 user.age = 31;
-const updatedUser = await userRepository.update(user);
+const updated = await repo.update(user);
+await repo.delete(updated.id);
 
-// Delete
-await userRepository.delete('123');
+// Bulk operations
+const createdMany = await repo.createAll([
+  new User({ id: "124", email: "a@example.com", firstName: "A", lastName: "One" }),
+  new User({ id: "125", email: "b@example.com", firstName: "B", lastName: "Two" }),
+]);
+const readMany = await repo.readAll(createdMany.map((u) => u.id));
+await repo.deleteAll(readMany.map((u) => u.id));
 ```
 
-## Using Statements for Queries
+The repository copies revision metadata back to both returned and source models after CRUD. Always read a document before updating it (or pass a model carrying its metadata) so updates use the current `_rev`.
 
-Build and execute queries using the Statement builder:
+## Statements and queries
 
-```typescript
-import { Condition } from '@decaf-ts/core';
+```ts
+import { Condition, OrderDirection } from "@decaf-ts/core";
 
-// Create a statement
 const statement = adapter.Statement<User>();
 
-// Build a query to find users older than 25, sorted by lastName
 const users = await statement
   .from(User)
-  .where(Condition.attribute<User>('age').gt(25))
-  .orderBy('lastName', 'asc')
+  .where(Condition.attribute<User>("age").gt(25))
+  .orderBy("lastName", OrderDirection.ASC)
   .limit(10)
   .execute<User[]>();
 
-// Query with multiple conditions
-const johnDoes = await statement
+const johnDoes = await adapter
+  .Statement<User>()
   .from(User)
   .where(
     Condition.and(
-      Condition.attribute<User>('lastName').eq('Doe'),
-      Condition.attribute<User>('age').gt(18)
+      Condition.attribute<User>("lastName").eq("Doe"),
+      Condition.attribute<User>("age").gt(18)
     )
   )
   .execute<User[]>();
 
-// Select specific fields
-const userEmails = await statement
+const projected = await adapter
+  .Statement<User>()
   .from(User)
-  .select(['email', 'firstName'])
-  .where(Condition.attribute<User>('age').gt(25))
-  .execute<Array<Pick<User, 'email' | 'firstName'>>>();
+  .select(["email", "firstName"])
+  .where(Condition.attribute<User>("age").gt(25))
+  .execute<Array<Pick<User, "email" | "firstName">>>();
 ```
+
+By default statements try to attach a generated `use_index` hint when model metadata can satisfy the query. The planner only keeps candidates CouchDB can legally use for the query shape: every index field must be constrained by the selector; fields before the first sort field must be strict equality (a direct value or `$eq`, not `$in`); sort fields must be contiguous in index order; and any trailing fields must be constrained by equality, `$in`, or a range operator. Unusable candidates are skipped, so the due-delivery query below selects the `nextAttemptAt` self-index rather than the `status`/`nextAttemptAt` composite, a topic query sorted only by `createdAt` selects the `createdAt` self-index, and adding `id` to that sort selects the `topic`/`createdAt`/`id` composite. `$in` conditions are treated as equality-like for scoring remaining candidates and are not scan-prone. When only an unusable candidate exists, no `use_index` is attached and no warning is logged; pass `{ forceNamedIndexes: false }` to `adapter.Statement(...)` to let CouchDB choose, or use `requireGeneratedUseIndex(...)` when a query must fail if no matching generated index exists. A planner failure throws `IndexPlanningError` with the index declaration to add. When a selector uses `$or`/`$nor` and no generated named index can be attached, the planner logs one warning per model/redacted selector/sort shape suggesting per-branch equality or range queries with matching `@index` declarations; scan-prone operator warnings are likewise logged once per redacted selector shape. Dedup keys use redacted selector shapes (literal leaves replaced by type tags such as `<string>` and `<number>`, never the selector values), and the planner's dedup sets are bounded at `MAX_WARNING_DEDUP_KEYS` (1000) with oldest-key eviction — so "once per shape" holds only while that shape remains retained.
 
 ## Pagination
 
-Paginate through query results:
+`paginate(...)` is asynchronous and returns a `CouchDBPaginator` backed by CouchDB bookmarks.
 
-```typescript
-// Create a paginator
+```ts
 const paginator = await adapter
   .Statement<User>()
   .from(User)
-  .where(Condition.attribute<User>('age').gt(18))
-  .orderBy('lastName', 'asc')
-  .paginate<User[]>(10); // 10 items per page
+  .where(Condition.attribute<User>("age").gt(18))
+  .orderBy("lastName", OrderDirection.ASC)
+  .paginate<User[]>(10);
 
-// Get the first page
 const page1 = await paginator.page(1);
-
-// Get the next page
 const page2 = await paginator.page(2);
 ```
 
-## Working with Sequences
+Random access to a later page requires the bookmark from an earlier page (or an explicit bookmark); page forward from page 1.
 
-Generate sequential IDs:
+## Index management
 
-```typescript
-import { SequenceOptions } from '@decaf-ts/core';
+```ts
+import { generateIndexes } from "@decaf-ts/for-couchdb";
 
-// Create a sequence
+const indexes = generateIndexes([User]); // throws IndexError if a generated index repeats a field
+await adapter.initialize(); // indexes flavour, alias, and registered models idempotently
+```
+
+`generateIndexes([User])` validates the generated declarations before returning: a composition that repeats the index's own field (or otherwise duplicates a field) throws `IndexError`. Use `findGeneratedIndexIssues(indexes)` to inspect duplicates without throwing, or `validateGeneratedIndexes(indexes)` to validate an existing list.
+
+Repositories register their model with the adapter automatically through `adapter.registerModel(model)`. You can also call `await adapter.ensureIndexes(User, Order)` directly to ensure specific models are indexed at any time, and `adapter.registerModel(User)` to queue indexing after initialization. `initialize()` indexes the union of models registered for the adapter's flavour, its alias, and models registered through these hooks. Index creation is idempotent and coalesced per model, and per-model failures are logged without rejecting `initialize()`. `settleIndexes()` (protected) awaits pending index work before a subclass executes a query.
+
+Use `generateIndexDoc` for a single index payload (the `order` argument is an `OrderDirection`):
+
+```ts
+import { generateIndexDoc } from "@decaf-ts/for-couchdb";
+import { OrderDirection } from "@decaf-ts/core";
+
+const indexConfig = generateIndexDoc("email", "users", ["firstName"], OrderDirection.ASC);
+```
+
+`generateIndexName` exported by the package comes from `indexes/generator` and accepts an array of name parts:
+
+```ts
+import { generateIndexName } from "@decaf-ts/for-couchdb";
+import { OrderDirection } from "@decaf-ts/core";
+
+const name = generateIndexName(["users", "email"], OrderDirection.ASC);
+```
+
+## Aggregate views
+
+```ts
+import { count, distinct, groupBy, max, min, sum, generateViews, generateViewIndexes } from "@decaf-ts/for-couchdb";
+import { model, ModelArg } from "@decaf-ts/decorator-validation";
+import { BaseModel, pk } from "@decaf-ts/core";
+
+@model()
+class Invoice extends BaseModel {
+  @pk({ type: "String", generated: false })
+  id!: string;
+
+  @groupBy(["customerId"])
+  customerId!: string;
+
+  @count()
+  status!: string;
+
+  @sum()
+  total!: number;
+
+  constructor(arg?: ModelArg<Invoice>) {
+    super(arg);
+  }
+}
+
+const designDocs = generateViews([Invoice]);
+const viewIndexes = generateViewIndexes([Invoice]);
+```
+
+View decorators accept `CouchDBViewOptions` (`name`, `ddoc`, `compositions`, `returnDocs`, `auth`, `map`, `reduce`, `value`) and aggregate options add `condition`/`value` as applicable. `groupBy` defaults `returnDocs` to `true`.
+
+## Sequences
+
+```ts
+import { SequenceOptions } from "@decaf-ts/core";
+
 const sequenceOptions: SequenceOptions = {
-  name: 'user-sequence',
+  name: "user-sequence",
   startWith: 1000,
   incrementBy: 1,
-  type: 'Number'
+  type: Number,
 };
 
 const sequence = await adapter.Sequence(sequenceOptions);
-
-// Get the next value
 const nextId = await sequence.next();
-
-// Get a range of values
-const idRange = await sequence.range(5); // Returns 5 sequential IDs
+const idRange = await sequence.range(5);
 ```
 
-## Index Management
+## Error handling
 
-Create and manage indexes:
+`CouchDBAdapter.parseError` (instance and static) maps CouchDB/HTTP errors to Decaf errors. `ConflictError` and `NotFoundError` live in `@decaf-ts/db-decorators`; `IndexError` and `IndexPlanningError` live in `@decaf-ts/for-couchdb`.
 
-```typescript
-import { generateIndexDoc } from '@decaf-ts/for-couchdb';
-
-// Generate an index configuration
-const indexConfig = generateIndexDoc(
-  'email',     // attribute
-  'users',     // tableName
-  ['firstName'], // compositions
-  'asc'        // order
-);
-
-// Create the index
-await adapter.db.createIndex(indexConfig);
-
-// Initialize indexes for all models
-await adapter.initialize();
-```
-
-## Error Handling
-
-Handle CouchDB-specific errors:
-
-```typescript
-import { IndexError, ConflictError, NotFoundError } from '@decaf-ts/for-couchdb';
+```ts
+import { ConflictError, NotFoundError } from "@decaf-ts/db-decorators";
+import { IndexError, IndexPlanningError } from "@decaf-ts/for-couchdb";
 
 try {
-  // Some operation that might fail
-  await userRepository.read('non-existent-id');
+  await repo.read("non-existent-id");
 } catch (error) {
   if (error instanceof NotFoundError) {
-    console.error('Document not found:', error.message);
+    console.error("Document not found:", error.message);
   } else if (error instanceof ConflictError) {
-    console.error('Document conflict:', error.message);
-  } else if (error instanceof IndexError) {
-    console.error('Index error:', error.message);
+    console.error("Document conflict:", error.message);
+  } else if (error instanceof IndexPlanningError || error instanceof IndexError) {
+    console.error("Index issue:", error.message);
   } else {
-    console.error('Unexpected error:', error);
+    throw error;
   }
 }
 ```
 
-## Raw Mango Queries
+## Raw Mango queries
 
-Execute raw Mango queries:
+```ts
+import { MangoQuery, CouchDBKeys } from "@decaf-ts/for-couchdb";
 
-```typescript
-import { MangoQuery } from '@decaf-ts/for-couchdb';
-
-// Define a raw Mango query
 const rawQuery: MangoQuery = {
   selector: {
-    '??table': 'users',
+    [CouchDBKeys.TABLE]: "users",
     age: { $gt: 25 },
-    lastName: { $eq: 'Doe' }
+    lastName: { $eq: "Doe" },
   },
-  fields: ['_id', 'firstName', 'lastName', 'email'],
-  sort: [{ lastName: 'asc' }],
-  limit: 20
+  fields: ["_id", "firstName", "lastName", "email"],
+  sort: [{ lastName: "asc" }],
+  limit: 20,
 };
 
-// Execute the raw query
-const results = await adapter.raw(rawQuery, true);
+const docs = await adapter.raw(rawQuery, true); // docsOnly = true
+const full = await adapter.raw(rawQuery, false); // full Mango response
 ```
 
-## Utility Functions
+## Warning redaction and deduplication
 
-Use utility functions for common operations:
+Planner and `raw()` warnings never log selector literal values. Dedup keys and logged query details use a redacted selector shape where literal leaves are replaced by type tags (`<string>`, `<number>`, `<boolean>`, `<null>`, `<date>`, `<regexp>`, `<bigint>`, and `<circular>`/`<max-depth>`/`<truncated>` placeholders for pathological input). Dedup sets are bounded (`BoundedWarningDedupSet`, default capacity `MAX_WARNING_DEDUP_KEYS = 1000`); inserting a new key when full evicts the oldest key, so a repeated shape warns again only after 1000 other distinct shapes evict it.
 
-```typescript
-import { reAuth, wrapDocumentScope, generateIndexName } from '@decaf-ts/for-couchdb';
+The redaction helpers are exported from `@decaf-ts/for-couchdb` (via `src/query/redact.ts` and `src/query/index.ts`):
 
-// Re-authenticate a connection
-await reAuth(connection, 'username', 'password');
+```ts
+import {
+  MAX_WARNING_DEDUP_KEYS,
+  BoundedWarningDedupSet,
+  redactSelectorShape,
+  safeJsonStringify,
+  buildRedactedMangoWarningDetails,
+  CouchDBKeys,
+} from "@decaf-ts/for-couchdb";
 
-// Wrap a document scope with automatic re-authentication
-const db = wrapDocumentScope(connection, 'my-database', 'username', 'password');
+const seen = new BoundedWarningDedupSet(MAX_WARNING_DEDUP_KEYS);
+seen.track("shape-key"); // true on first sighting; false for a duplicate (refreshes recency, evicts oldest when full)
 
-// Generate an index name
-const indexName = generateIndexName('email', 'users', ['firstName'], 'asc');
+redactSelectorShape({ age: { $gt: 18 }, name: "Doe" });
+// → { age: { $gt: "<number>" }, name: "<string>" }
+
+safeJsonStringify({ amount: 10n }); // '{"amount":"<bigint>"}'; returns "<unserializable>" instead of throwing
+
+const { details, key } = buildRedactedMangoWarningDetails(
+  {
+    selector: { [CouchDBKeys.TABLE]: "users", age: { $gt: 25 } },
+    limit: 20,
+  },
+  "No matching index found"
+);
+// details.selector is redacted; key is the stable serialized dedup key
 ```
 
+## Utility functions
+
+```ts
+import {
+  reAuth,
+  wrapDocumentScope,
+  testReservedAttributes,
+  generateIndexDoc,
+} from "@decaf-ts/for-couchdb";
+
+const ok = await reAuth(nanoConnection, "username", "password");
+const db = wrapDocumentScope(nanoConnection, "my-database", "username", "password");
+// The wrapped scope re-authenticates before insert, bulk, fetch, createIndex, get, put,
+// destroy, find and view, and exposes the native connection under CouchDBKeys.NATIVE ("__native").
+testReservedAttributes("_rev"); // truthy: leading underscore is reserved
+```
+
+## FAQ / Known Issues
+
+- **Why does my query throw `IndexPlanningError`?** The planner requires a generated index matching the selector/sort. Add `@index(...)` (or a default query attribute) to the model, or pass `{ forceNamedIndexes: false }` to `Statement` to allow a full scan. `$in` conditions count as equality-like for candidate scoring, but `$or`/`$nor` selectors cannot attach a generated named index and log an actionable warning instead; split them into per-branch queries.
+- **Why can the same query shape warn again after being logged once?** Planner and `raw()` warning dedup is bounded: keys are redacted selector/query shapes retained in a `BoundedWarningDedupSet` of at most `MAX_WARNING_DEDUP_KEYS` (1000) entries with oldest-key eviction. A shape warns once while retained, but after 1000 other distinct shapes evict it, that shape logs again. Dedup keys replace selector literals with type tags (`<string>`, `<number>`, …), so selector values are never written to logs.
+- **Why does `generateIndexes` throw `IndexError`?** A generated index repeats a field (for example an `@index` composition that also lists the decorated property). Remove the duplicate field from the composition so the composite starts after its own field.
+- **`CouchDBSequence` does not exist.** Use `adapter.Sequence(...)`; sequence state is stored via core's `SequenceModel`.
+- **`generateIndexName` signature:** package export takes `(nameParts: string[], direction?, compositions?, separator?)`; `generateIndexDoc` takes `(attribute, tableName, compositions?, order?, separator?)`.
+- **Importing errors:** `ConflictError`/`NotFoundError`/`ConnectionError`/`InternalError` come from `@decaf-ts/db-decorators` (or `@decaf-ts/core` for `ConnectionError`), not `@decaf-ts/for-couchdb`. Only index errors come from `for-couchdb`.
+- **Updates fail with conflict:** read the model first (or ensure the model carries `PersistenceKeys.METADATA` with the current `_rev`) before calling `update`.
+- **`adapter.db` is not public:** in your custom adapter keep the client private; use `adapter.initialize()` to create indexes, or expose your own helper.
 
 ## Coding Principles
 
@@ -468,11 +544,11 @@ If you have bug reports, questions or suggestions please [create a new issue](ht
 
 ## Contributing
 
-I am grateful for any contributions made to this project. Please read [this](./workdocs/98-Contributing.md) to get started.
+I am grateful for any contributions made to this project. Please read [this](./workdocs/tutorials/Contributing.md) to get started.
 
 ## Supporting
 
-The first and easiest way you can support it is by [Contributing](./workdocs/98-Contributing.md). Even just finding a typo in the documentation is important.
+The first and easiest way you can support it is by [Contributing](./workdocs/tutorials/Contributing.md). Even just finding a typo in the documentation is important.
 
 Financial support is always welcome and helps keep both me and the project alive and healthy.
 

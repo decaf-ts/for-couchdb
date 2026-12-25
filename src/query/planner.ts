@@ -9,6 +9,12 @@ import {
   generateModelIndexName,
 } from "../indexes/generator";
 import { IndexPlanningError } from "../errors/IndexPlanningError";
+import {
+  BoundedWarningDedupSet,
+  MAX_WARNING_DEDUP_KEYS,
+  redactSelectorShape,
+  safeJsonStringify,
+} from "./redact";
 
 export type MangoIndexCandidate = {
   name: string;
@@ -50,13 +56,54 @@ export type ReversedIndexDeclaration = {
 
 const SCAN_PRONE_OPERATORS = new Set([
   "$or",
-  "$in",
   "$regex",
   "$nin",
   "$not",
   "$ne",
   "$nor",
 ]);
+
+const REPORTED_UNATTACHABLE_INDEX = new BoundedWarningDedupSet(
+  MAX_WARNING_DEDUP_KEYS
+);
+
+function getSortShape(query: MangoQuery): unknown {
+  try {
+    return (query.sort || []).map((entry) => {
+      const normalized = normalizeSortField(entry);
+      return normalized
+        ? { field: normalized.field, direction: normalized.direction ?? null }
+        : null;
+    });
+  } catch {
+    return "<unserializable>";
+  }
+}
+
+/**
+ * @description Warns once per query shape when a generated index cannot be attached
+ * @summary Builds a key from the model name, selector, and sort, skips logging when that key has already been reported, and otherwise logs an actionable message explaining that generated indexes cannot be attached to `$or`/`$nor` selectors.
+ * @param {Constructor} [clazz] - The model constructor being planned
+ * @param {MangoQuery} query - The query whose selector uses `$or` or `$nor`
+ * @param {MangoPlannerLog} [log] - Optional logger receiving the warning
+ * @returns {void}
+ */
+function warnUnattachableIndex(
+  clazz: Constructor | undefined,
+  query: MangoQuery,
+  log?: MangoPlannerLog
+): void {
+  if (!clazz || !log?.warn) return;
+  const key = safeJsonStringify({
+    model: clazz.name,
+    selector: redactSelectorShape(query.selector),
+    sort: getSortShape(query),
+  });
+  if (!REPORTED_UNATTACHABLE_INDEX.track(key)) return;
+  log.warn(
+    `Cannot attach a generated CouchDB use_index to ${clazz.name}: the selector uses $or/$nor. Split it into per-branch equality/range queries with matching @index declarations.`
+  );
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -109,6 +156,14 @@ export function getSortDirection(
     .find(Boolean)?.direction;
 }
 
+/**
+ * @description Collects fields matched by equality-like selector operators
+ * @summary Walks the selector, including `$and` and `$or` branches, and adds every field constrained by `$eq` or `$in`, or by a direct non-object value. `$in` is treated as equality-like so membership queries can score index candidates, and it is no longer considered scan-prone.
+ * @param {MangoSelector} [selector={}] - The Mango selector to inspect
+ * @returns {Set<string>} The equality-like field names
+ * @function getEqualitySelectorFields
+ * @memberOf module:for-couchdb
+ */
 export function getEqualitySelectorFields(
   selector: MangoSelector = {}
 ): Set<string> {
@@ -138,7 +193,10 @@ export function getEqualitySelectorFields(
         continue;
       }
 
-      if (Object.prototype.hasOwnProperty.call(value, CouchDBOperator.EQUAL)) {
+      if (
+        Object.prototype.hasOwnProperty.call(value, CouchDBOperator.EQUAL) ||
+        Object.prototype.hasOwnProperty.call(value, CouchDBOperator.IN)
+      ) {
         fields.add(key);
       }
     }
@@ -187,6 +245,90 @@ export function getRangeSelectorFields(
 
   visit(selector);
   return fields;
+}
+
+/**
+ * @description Collects fields constrained by strict equality in a Mango selector
+ * @summary Walks the selector, including `$and` and `$or` branches, and adds every field constrained by a direct non-object value or an explicit `$eq` operator. Unlike {@link getEqualitySelectorFields}, `$in` is excluded because CouchDB only uses a leading index field to satisfy a sort when the selector matches it by strict equality.
+ * @param {MangoSelector} [selector={}] - The Mango selector to inspect
+ * @returns {Set<string>} The strictly equality-constrained field names
+ */
+function getStrictEqualitySelectorFields(
+  selector: MangoSelector = {}
+): Set<string> {
+  const fields = new Set<string>();
+
+  const visit = (node: any): void => {
+    if (!node || typeof node !== "object") return;
+
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+
+    if (Array.isArray(node[CouchDBGroupOperator.AND])) {
+      node[CouchDBGroupOperator.AND].forEach(visit);
+      return;
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (key === CouchDBGroupOperator.OR || key === CouchDBGroupOperator.AND) {
+        visit(value);
+        continue;
+      }
+
+      if (!isPlainObject(value)) {
+        fields.add(key);
+        continue;
+      }
+
+      if (Object.prototype.hasOwnProperty.call(value, CouchDBOperator.EQUAL)) {
+        fields.add(key);
+      }
+    }
+  };
+
+  visit(selector);
+  return fields;
+}
+
+/**
+ * @description Reports whether a generated index candidate can serve a query without CouchDB rejecting `use_index`
+ * @summary Mirrors the validity rules CouchDB Mango applies to an index used for a query. Without a sort, every candidate field must be selector-constrained through equality, `$in`, or a range operator. With a sort, the first sorted field must appear in the candidate; every candidate field before it must be strictly equality-constrained (direct value or `$eq`), the sorted fields must match a contiguous candidate segment in order, and any trailing candidate fields must be selector-constrained. `$in` counts as a constraint, so a trailing field matched by `$in` is accepted, but a leading field matched only by `$in` is rejected.
+ * @param {MangoIndexCandidate} candidate - The generated index candidate to evaluate
+ * @param {Set<string>} strictEqualityFields - Fields constrained by strict equality (direct value or `$eq`), including the table field
+ * @param {Set<string>} constrainedFields - Fields constrained by equality, `$in`, or range operators, including the table field
+ * @param {string[]} sortFields - The query's ordered sort fields
+ * @returns {boolean} `true` when the candidate is usable for the query shape, `false` otherwise
+ */
+function isCandidateUsableForQuery(
+  candidate: MangoIndexCandidate,
+  strictEqualityFields: Set<string>,
+  constrainedFields: Set<string>,
+  sortFields: string[]
+): boolean {
+  const fields = candidate.fields;
+
+  if (!sortFields.length) {
+    return fields.every((field) => constrainedFields.has(field));
+  }
+
+  const firstSortIndex = fields.indexOf(sortFields[0]);
+  if (firstSortIndex === -1) return false;
+
+  for (let i = 0; i < firstSortIndex; i += 1) {
+    if (!strictEqualityFields.has(fields[i])) return false;
+  }
+
+  for (let i = 0; i < sortFields.length; i += 1) {
+    if (fields[firstSortIndex + i] !== sortFields[i]) return false;
+  }
+
+  for (let i = firstSortIndex + sortFields.length; i < fields.length; i += 1) {
+    if (!constrainedFields.has(fields[i])) return false;
+  }
+
+  return true;
 }
 
 function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[] {
@@ -301,6 +443,18 @@ export function findGeneratedIndexCandidateByName(
   );
 }
 
+/**
+ * @description Selects a generated CouchDB index that can safely serve a Mango query
+ * @summary Returns `undefined` when the query already sets `use_index` or combines selector branches with `$or`/`$nor`, because a single generated named index cannot be proven valid for those selectors. Otherwise collects generated candidates and rejects any candidate CouchDB Mango would refuse for the query shape, as enforced by {@link isCandidateUsableForQuery}. Remaining candidates are filtered by optional sort coverage and scored by equality, range, and sort coverage, source (`defaultQuery` before `@index`), and direction match; the highest-scoring candidate wins, with ties broken toward fewer fields. Returns `undefined` when no candidate satisfies the query.
+ * @param {Constructor} clazz - The model constructor whose `@index` metadata and table name describe the candidates
+ * @param {MangoQuery} query - The Mango query to resolve an index for
+ * @param {Object} [options={}] - Resolution options
+ * @param {boolean} [options.preserveDefaultQuery=true] - Allow default query indexes to satisfy the query shape
+ * @param {boolean} [options.requireSortCoverage=false] - Require candidates to cover the query sort
+ * @returns {MangoIndexResolution | undefined} The selected candidate and its `use_index` value, or `undefined` when none is usable
+ * @function resolveGeneratedIndexForQuery
+ * @memberOf module:for-couchdb
+ */
 export function resolveGeneratedIndexForQuery(
   clazz: Constructor,
   query: MangoQuery,
@@ -327,10 +481,16 @@ export function resolveGeneratedIndexForQuery(
   const candidates = collectGeneratedIndexEntries(clazz);
   const equalityFields = getEqualitySelectorFields(query.selector);
   const rangeFields = getRangeSelectorFields(query.selector);
+  const strictEqualityFields = getStrictEqualitySelectorFields(query.selector);
   const sortFields = getSortFields(query);
   const sortDirection = getSortDirection(query);
 
   equalityFields.add(CouchDBKeys.TABLE);
+  strictEqualityFields.add(CouchDBKeys.TABLE);
+  const constrainedFields = new Set<string>([
+    ...equalityFields,
+    ...rangeFields,
+  ]);
 
   const scored = candidates
     .map((candidate) => {
@@ -344,6 +504,17 @@ export function resolveGeneratedIndexForQuery(
 
       if (!candidate.fields.includes(CouchDBKeys.TABLE)) return undefined;
       if (candidate.fields[0] !== CouchDBKeys.TABLE) return undefined;
+
+      if (
+        !isCandidateUsableForQuery(
+          candidate,
+          strictEqualityFields,
+          constrainedFields,
+          sortFields
+        )
+      ) {
+        return undefined;
+      }
 
       const candidateFields = candidate.fields.filter(
         (field) => field !== CouchDBKeys.TABLE
@@ -515,6 +686,22 @@ export function reverseRequiredShapeToIndexDeclaration(
   };
 }
 
+/**
+ * @description Attaches or validates a generated CouchDB `use_index` hint for a query
+ * @summary Resolves a generated index candidate from model metadata, rejecting candidates CouchDB Mango would refuse for the query shape, and, when found, assigns `query.use_index`. When no candidate is found, the selector uses `$or`/`$nor`, and named indexes are not explicitly disabled, it logs an actionable warning once per model, selector, and sort shape explaining that generated indexes cannot be attached and suggesting per-branch equality/range queries with matching `@index` declarations. When `options.requireIndex` is true it throws {@link IndexPlanningError} describing the index declaration to add. `$in` conditions count as equality selectors for candidate scoring.
+ * @param {Constructor} [clazz] - The model constructor used to resolve generated indexes
+ * @param {MangoQuery} query - The query to inspect and optionally annotate
+ * @param {MangoPlannerLog} [log] - Optional logger receiving debug and warning messages
+ * @param {Object} [options={}] - Planner options
+ * @param {boolean} [options.preserveDefaultQuery=true] - Allow default query indexes to satisfy the shape
+ * @param {boolean} [options.requireSortCoverage=false] - Require candidates to cover the query sort
+ * @param {boolean} [options.requireIndex=false] - Throw when no generated index can satisfy the query
+ * @param {boolean} [options.forceNamedIndexes] - When explicitly `false`, skip named-index attachment and unattachable-index warnings
+ * @returns {void}
+ * @throws {IndexPlanningError} When `requireIndex` is true and no generated index satisfies the query
+ * @function attachGeneratedUseIndex
+ * @memberOf module:for-couchdb
+ */
 export function attachGeneratedUseIndex(
   clazz: Constructor | undefined,
   query: MangoQuery,
@@ -532,6 +719,9 @@ export function attachGeneratedUseIndex(
     return;
   }
 
+  const hasOrNor =
+    selectorContainsOperator(query.selector, CouchDBGroupOperator.OR) ||
+    selectorContainsOperator(query.selector, "$nor");
   const resolved = resolveGeneratedIndexForQuery(clazz, query, {
     preserveDefaultQuery: options.preserveDefaultQuery ?? true,
     requireSortCoverage: options.requireSortCoverage ?? false,
@@ -543,6 +733,10 @@ export function attachGeneratedUseIndex(
       `Attached Mango use_index=${JSON.stringify(resolved.use_index)} from ${resolved.candidate.source} metadata`
     );
     return;
+  }
+
+  if (hasOrNor && options.forceNamedIndexes !== false) {
+    warnUnattachableIndex(clazz, query, log);
   }
 
   if (!options.requireIndex) return;
@@ -601,12 +795,31 @@ export function requireGeneratedUseIndex(
   });
 }
 
+const REPORTED_SCAN_PRONE = new BoundedWarningDedupSet(
+  MAX_WARNING_DEDUP_KEYS
+);
+
+/**
+ * @description Warns about scan-prone Mango operators in a selector
+ * @summary Recursively walks the selector and logs a warning for each operator in the scan-prone set: `$or`, `$regex`, `$nin`, `$not`, `$ne`, and `$nor`. `$in` is not scan-prone because it is treated as equality-like for index scoring. At the top-level `selector` path, warnings are deduplicated per serialized selector shape so the same query shape warns only once per process.
+ * @param {unknown} selector - The selector node to inspect
+ * @param {MangoPlannerLog} [log] - Optional logger receiving warning messages
+ * @param {string} [path="selector"] - Path used in warning messages; only the top-level `selector` path is deduplicated
+ * @returns {void}
+ * @function warnScanProneMangoOperators
+ * @memberOf module:for-couchdb
+ */
 export function warnScanProneMangoOperators(
   selector: unknown,
   log?: MangoPlannerLog,
   path = "selector"
 ): void {
   if (!selector || typeof selector !== "object") return;
+
+  if (path === "selector" && log?.warn) {
+    const key = safeJsonStringify(redactSelectorShape(selector));
+    if (!REPORTED_SCAN_PRONE.track(key)) return;
+  }
 
   if (Array.isArray(selector)) {
     selector.forEach((entry, index) =>

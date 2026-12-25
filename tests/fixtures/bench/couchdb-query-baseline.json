@@ -1,0 +1,122 @@
+{
+  "schemaVersion": "couchdb-query-bench@1",
+  "issue": "SAA-5402",
+  "module": "@decaf-ts/for-couchdb",
+  "version": "1.2.0",
+  "adapter": "for-couchdb (query translation)",
+  "environment": {
+    "node": "v24.24.0",
+    "platform": "linux",
+    "arch": "x64",
+    "cpu": "Intel(R) Core(TM) i9-14900HX",
+    "generatedAt": "2026-12-24T18:32:12.025Z"
+  },
+  "reproduction": "npm run build && node bench/run-query-bench.mjs --update",
+  "methodology": "Built CJS artifacts. Measures metadata-derived CouchDBStatement Mango query translation (build) only; no network. Batched samples via process.hrtime.bigint() after warmup; checksums validate every built query. Live CouchDB/Pouch CRUD, bulk and aggregate metrics live in the for-nano and for-pouch adapter benchmarks. Ratio-based and opt-in only; no CI gate by default.",
+  "budgets": {
+    "latencyRegressionRatio": 1.5
+  },
+  "selfChecks": {
+    "select.plain.table": true,
+    "select.plain.limit": true,
+    "select.filtered.gt": true,
+    "select.filtered.table": true,
+    "select.filtered.sort": true,
+    "select.startsWith.range": true,
+    "aggregate.countFiltered.selector": true,
+    "aggregate.sumFiltered.selector": true,
+    "aggregate.groupBy.table": true
+  },
+  "workloads": {
+    "statement.select.plain": {
+      "iterations": 300,
+      "batch": 50,
+      "operations": 15000,
+      "warmup": 30,
+      "totalMs": 49.894,
+      "nsPerOp": 3149.86,
+      "opsPerSec": 317474.4,
+      "p50Ms": 0.0031499,
+      "p95Ms": 0.0044639,
+      "p99Ms": 0.0064603,
+      "meanMs": 0.0033262,
+      "minMs": 0.0023605,
+      "maxMs": 0.0073619
+    },
+    "statement.select.filtered": {
+      "iterations": 300,
+      "batch": 50,
+      "operations": 15000,
+      "warmup": 30,
+      "totalMs": 88.571,
+      "nsPerOp": 5474.98,
+      "opsPerSec": 182649.1,
+      "p50Ms": 0.005475,
+      "p95Ms": 0.0081107,
+      "p99Ms": 0.0095287,
+      "meanMs": 0.0059047,
+      "minMs": 0.004937,
+      "maxMs": 0.0102836
+    },
+    "statement.select.startsWith": {
+      "iterations": 300,
+      "batch": 50,
+      "operations": 15000,
+      "warmup": 30,
+      "totalMs": 88.656,
+      "nsPerOp": 5567.44,
+      "opsPerSec": 179615.8,
+      "p50Ms": 0.0055674,
+      "p95Ms": 0.008389,
+      "p99Ms": 0.0106262,
+      "meanMs": 0.0059104,
+      "minMs": 0.004972,
+      "maxMs": 0.0116613
+    },
+    "statement.aggregate.countFiltered": {
+      "iterations": 300,
+      "batch": 50,
+      "operations": 15000,
+      "warmup": 30,
+      "totalMs": 93.017,
+      "nsPerOp": 5988.64,
+      "opsPerSec": 166982.8,
+      "p50Ms": 0.0059886,
+      "p95Ms": 0.0081435,
+      "p99Ms": 0.0088179,
+      "meanMs": 0.0062012,
+      "minMs": 0.0054527,
+      "maxMs": 0.0105728
+    },
+    "statement.aggregate.sumFiltered": {
+      "iterations": 300,
+      "batch": 50,
+      "operations": 15000,
+      "warmup": 30,
+      "totalMs": 97.293,
+      "nsPerOp": 6118.58,
+      "opsPerSec": 163436.6,
+      "p50Ms": 0.0061186,
+      "p95Ms": 0.0089268,
+      "p99Ms": 0.0110026,
+      "meanMs": 0.0064862,
+      "minMs": 0.0056344,
+      "maxMs": 0.0139539
+    },
+    "statement.aggregate.groupBy": {
+      "iterations": 300,
+      "batch": 50,
+      "operations": 15000,
+      "warmup": 30,
+      "totalMs": 41.147,
+      "nsPerOp": 2626.52,
+      "opsPerSec": 380731.9,
+      "p50Ms": 0.0026265,
+      "p95Ms": 0.0032828,
+      "p99Ms": 0.0048166,
+      "meanMs": 0.0027431,
+      "minMs": 0.0025171,
+      "maxMs": 0.0052456
+    }
+  }
+}

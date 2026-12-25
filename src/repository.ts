@@ -7,13 +7,25 @@ import { ContextOf } from "@decaf-ts/core";
 import {
   enforceDBDecorators,
   reduceErrorsToPrint,
+  ConflictError,
   InternalError,
   OperationKeys,
   ValidationError,
   BulkCrudOperationKeys,
 } from "@decaf-ts/db-decorators";
+import {
+  CONDITIONAL_UPDATE_GUARD,
+  type ConditionalUpdateGuard,
+} from "@decaf-ts/core";
 import type { PrimaryKeyType } from "@decaf-ts/db-decorators";
 
+/**
+ * @description Repository implementation for CouchDB-backed models
+ * @summary Extends the core repository with CouchDB `_rev` metadata preservation across CRUD operations and
+ * enforces conditional update guards against the freshly stored document before merge and validation.
+ * @template M - Model type managed by this repository
+ * @template A - CouchDB adapter type
+ */
 export class CouchDBRepository<
   M extends Model,
   A extends CouchDBAdapter<any, any, any>,
@@ -117,12 +129,19 @@ export class CouchDBRepository<
 
   /**
    * @description Prepares a model for update.
-   * @summary Validates the model and prepares it for update in the database.
+   * @summary Validates the model and prepares it for update in the database. When the operation context carries a
+   * `CONDITIONAL_UPDATE_GUARD`, the persisted record is freshly read and the guard is evaluated against it before any
+   * merge and validation; a rejected guard aborts the update with a `ConflictError`. This prefix method only
+   * evaluates the guard against the fresh stored model: the strict quorum write and `202` read confirmation are
+   * enforced by the adapter's guarded update path (`strictConditionalUpdate`), while CouchDB `_rev` compare-and-swap
+   * remains the document-level conflict guard for every successful write.
+   * @template M - The model type being updated.
    * @param {M} model - The model to update.
    * @param {...any[]} args - Additional arguments.
    * @return The prepared model and context arguments.
    * @throws {InternalError} If the model has no primary key value.
    * @throws {ValidationError} If the model fails validation.
+   * @throws {ConflictError} If a `CONDITIONAL_UPDATE_GUARD` is present and returns `false` for the persisted record.
    */
   protected override async updatePrefix(
     model: M,
@@ -144,10 +163,17 @@ export class CouchDBRepository<
       );
     let oldModel: M | undefined;
     let oldMetadata: any;
+    const guard = (ctx as any)?.getOrUndefined?.(
+      CONDITIONAL_UPDATE_GUARD
+    ) as ConditionalUpdateGuard | undefined;
 
-    if (ctx.get("applyUpdateValidation")) {
+    if (ctx.get("applyUpdateValidation") || guard) {
       oldModel = await this.read(pk as string);
       oldMetadata = oldModel ? getMetadata(oldModel) : undefined;
+      if (guard && !guard(oldModel as any))
+        throw new ConflictError(
+          `Conditional update failed for ${Model.tableName(this.class)} ${pk}`
+        );
 
       if (ctx.get("mergeForUpdate"))
         model = Model.merge(oldModel, model, this.class);
