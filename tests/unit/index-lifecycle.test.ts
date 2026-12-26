@@ -286,9 +286,16 @@ describe("query planner $in resolution and warning dedupe", () => {
   ) {
     class QueryModel extends BaseModel {}
     Object.defineProperty(QueryModel, "name", { value: name });
-    jest.spyOn(Model, "tableName").mockReturnValue(tableName);
-    jest.spyOn(Model, "indexes").mockReturnValue(indexes as any);
-    jest.spyOn(Model, "defaultQueryAttributes").mockReturnValue([] as any);
+    table(tableName)(QueryModel);
+    Object.entries(indexes).forEach(([field, variants]) => {
+      Object.values(variants || {}).forEach((meta: any) => {
+        if (!meta) return;
+        (index as any)(meta.directions, meta.compositions, meta.name)(
+          QueryModel.prototype,
+          field
+        );
+      });
+    });
     return QueryModel as unknown as Constructor<BaseModel>;
   }
 

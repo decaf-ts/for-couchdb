@@ -1,5 +1,13 @@
 import { it } from "@decaf-ts/for-testing";
-import { BaseModel, index, OrderDirection, pk } from "@decaf-ts/core";
+import {
+  BaseModel,
+  defaultQueryAttr,
+  index,
+  OrderDirection,
+  pk,
+  table,
+  tableName,
+} from "@decaf-ts/core";
 import { Model, model, ModelArg } from "@decaf-ts/decorator-validation";
 import { uses } from "@decaf-ts/decoration";
 import {
@@ -8,7 +16,13 @@ import {
 } from "../../../src/indexes/generator";
 import { CouchDBKeys } from "../../../src/constants";
 
-class CompositeIndexModel extends BaseModel {}
+@table("composite_index_model")
+class CompositeIndexModel extends BaseModel {
+  @index([OrderDirection.ASC, OrderDirection.DSC], ["secondary"])
+  primary!: string;
+
+  secondary!: string;
+}
 
 describe("generateIndexes", () => {
   afterEach(() => {
@@ -16,20 +30,6 @@ describe("generateIndexes", () => {
   });
 
   it("creates direction-specific indexes for indexed compositions", () => {
-    jest.spyOn(Model, "indexes").mockReturnValue({
-      primary: {
-        index: {
-          directions: [OrderDirection.ASC, OrderDirection.DSC],
-          compositions: ["secondary"],
-          name: undefined,
-        },
-      },
-    } as any);
-
-    jest
-      .spyOn(Model, "tableName")
-      .mockReturnValue("composite_index_model");
-
     const indexes = generateIndexes([CompositeIndexModel]);
 
     const baseIndex = indexes.find(
@@ -76,13 +76,11 @@ describe("generateIndexes", () => {
   });
 
   it("indexes default query attributes", () => {
-    class DefaultAttrModel extends BaseModel {}
-
-    jest.spyOn(Model, "indexes").mockReturnValue({} as any);
-    jest
-      .spyOn(Model, "defaultQueryAttributes")
-      .mockReturnValue(["defaultAttr"] as any);
-    jest.spyOn(Model, "tableName").mockReturnValue("default_attr_model");
+    @table("default_attr_model")
+    class DefaultAttrModel extends BaseModel {
+      @defaultQueryAttr()
+      defaultAttr!: string;
+    }
 
     const indexes = generateIndexes([DefaultAttrModel]);
 
@@ -131,21 +129,21 @@ describe("generateIndexes", () => {
       }
     }
 
-    const tableName = Model.tableName(RealCompositeIndexModel);
+    const modelTableName = tableName(RealCompositeIndexModel);
     const indexes = generateIndexes([RealCompositeIndexModel]);
     const names = indexes.map((idx) => idx.name);
 
     expect(names).toEqual(
       expect.arrayContaining([
-        `${tableName}_status_asc_index`,
-        `${tableName}_status_desc_index`,
-        `${tableName}_status_id_asc_index`,
-        `${tableName}_status_id_desc_index`,
+        `${modelTableName}_status_asc_index`,
+        `${modelTableName}_status_desc_index`,
+        `${modelTableName}_status_id_asc_index`,
+        `${modelTableName}_status_id_desc_index`,
       ])
     );
 
     const compositeAsc = indexes.find(
-      (idx) => idx.name === `${tableName}_status_id_asc_index`
+      (idx) => idx.name === `${modelTableName}_status_id_asc_index`
     );
     expect(compositeAsc?.index.fields).toEqual([
       { [CouchDBKeys.TABLE]: OrderDirection.ASC },

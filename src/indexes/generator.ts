@@ -1,4 +1,11 @@
-import { IndexMetadata, OrderDirection, PersistenceKeys } from "@decaf-ts/core";
+import {
+  IndexMetadata,
+  OrderDirection,
+  PersistenceKeys,
+  defaultQueryAttributes as modelDefaultQueryAttributes,
+  indexes as modelIndexesOf,
+  tableName as tableNameOfModel,
+} from "@decaf-ts/core";
 import { CouchDBKeys } from "../constants";
 import { DefaultSeparator } from "@decaf-ts/db-decorators";
 import { Model } from "@decaf-ts/decorator-validation";
@@ -209,10 +216,10 @@ export function generateIndexes<M extends Model>(
   };
 
   models.forEach((m) => {
-    const modelTableName = Model.tableName(m);
+    const modelTableName = tableNameOfModel(m);
     let defaultQueryAttrs: string[];
     try {
-      defaultQueryAttrs = Model.defaultQueryAttributes(m);
+      defaultQueryAttrs = modelDefaultQueryAttributes(m);
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
     } catch (err) {
       defaultQueryAttrs = [];
@@ -261,7 +268,7 @@ export function generateIndexes<M extends Model>(
       });
     });
 
-    const ind: Record<string, IndexMetadata> = Model.indexes(m);
+    const ind: Record<string, IndexMetadata> = modelIndexesOf(m);
     Object.entries(ind).forEach(([key, value]) => {
       const metadataEntries: [string, IndexMetadata][] = [];
       Object.entries(value || {}).forEach(([, metadataValue]) => {

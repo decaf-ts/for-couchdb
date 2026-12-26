@@ -10,6 +10,9 @@ import {
   PreparedModel,
   CONDITIONAL_UPDATE_GUARD,
   type ConditionalUpdateGuard,
+  tableName as modelTableName,
+  columnName as modelColumnName,
+  relations as modelRelations,
 } from "@decaf-ts/core";
 import { CouchDBKeys, reservedAttributes } from "./constants";
 import {
@@ -589,7 +592,7 @@ export abstract class CouchDBAdapter<
     if (value !== null) return value;
     let relation: { key?: string } | undefined;
     try {
-      relation = Model.relations(clazz, key as keyof M) as unknown as {
+      relation = modelRelations(clazz, key as keyof M) as unknown as {
         key?: string;
       };
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -611,7 +614,7 @@ export abstract class CouchDBAdapter<
     const result = Object.entries(split.model).reduce(
       (accum: Record<string, any>, [key, val]) => {
         if (typeof val === "undefined") return accum;
-        const mappedProp: string = Model.columnName(
+        const mappedProp: string = modelColumnName(
           model.constructor as Constructor<M>,
           key as keyof M
         );
@@ -665,7 +668,7 @@ export abstract class CouchDBAdapter<
     ...args: ContextualArgs<C>
   ): [Constructor<M>, PrimaryKeyType, Record<string, any>, ...any[], Context] {
     const { ctxArgs } = this.logCtx(args, this.createPrefix);
-    const tableName = Model.tableName(clazz);
+    const tableName = modelTableName(clazz);
     const record: Record<string, any> = {};
     Object.assign(record, model);
     // Set the discriminator fields AFTER Object.assign so model data cannot
@@ -709,7 +712,7 @@ export abstract class CouchDBAdapter<
     models: Record<string, any>[],
     ...args: ContextualArgs<C>
   ) {
-    const tableName = Model.tableName(clazz);
+    const tableName = modelTableName(clazz);
     if (ids.length !== models.length)
       throw new InternalError("Ids and models must have the same length");
     const { ctxArgs } = this.logCtx(args, this.createAllPrefix);
@@ -755,7 +758,7 @@ export abstract class CouchDBAdapter<
     model: Record<string, any>,
     ...args: ContextualArgs<C>
   ) {
-    const tableName = Model.tableName(clazz);
+    const tableName = modelTableName(clazz);
     const { ctxArgs } = this.logCtx(args, this.updatePrefix);
     const record: Record<string, any> = {};
     const rev = model[PersistenceKeys.METADATA];
@@ -803,7 +806,7 @@ export abstract class CouchDBAdapter<
     models: Record<string, any>[],
     ...args: ContextualArgs<C>
   ) {
-    const tableName = Model.tableName(clazz);
+    const tableName = modelTableName(clazz);
     if (ids.length !== models.length)
       throw new InternalError("Ids and models must have the same length");
     const { ctxArgs } = this.logCtx(args, this.updateAllPrefix);
@@ -854,7 +857,7 @@ export abstract class CouchDBAdapter<
     }
     if (!response.ok)
       throw new InternalError(
-        `Failed to ${verb} doc id: ${id} in table ${tableLabel ?? Model.tableName(tableName)}`
+        `Failed to ${verb} doc id: ${id} in table ${tableLabel ?? modelTableName(tableName)}`
       );
     return this.assignMetadata(model, response.rev as string);
   }
@@ -897,7 +900,7 @@ export abstract class CouchDBAdapter<
     id: PrimaryKeyType,
     read: (id: string) => Promise<any>
   ): Promise<Record<string, any>> {
-    const _id = this.generateId(Model.tableName(tableName), id);
+    const _id = this.generateId(modelTableName(tableName), id);
     let record: Record<string, any>;
     try {
       record = await read(_id);
@@ -913,7 +916,7 @@ export abstract class CouchDBAdapter<
     read: (id: string) => Promise<any>,
     remove: (id: string, rev: string) => Promise<unknown>
   ): Promise<Record<string, any>> {
-    const _id = this.generateId(Model.tableName(tableName), id);
+    const _id = this.generateId(modelTableName(tableName), id);
     let record: Record<string, any>;
     try {
       record = await read(_id);

@@ -1,4 +1,9 @@
-import { OrderDirection } from "@decaf-ts/core";
+import {
+  OrderDirection,
+  defaultQueryAttributes as modelDefaultQueryAttributes,
+  indexes as modelIndexesOf,
+  tableName as modelTableName,
+} from "@decaf-ts/core";
 import { Constructor } from "@decaf-ts/decoration";
 import { Model } from "@decaf-ts/decorator-validation";
 import { CouchDBKeys } from "../constants";
@@ -332,7 +337,7 @@ function isCandidateUsableForQuery(
 }
 
 function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[] {
-  const tableName = Model.tableName(clazz);
+  const tableName = modelTableName(clazz);
   const candidates: MangoIndexCandidate[] = [];
 
   const tableIndexName = generateIndexName([CouchDBKeys.TABLE]);
@@ -345,7 +350,7 @@ function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[]
 
   let defaultQueryAttrs: string[];
   try {
-    defaultQueryAttrs = Model.defaultQueryAttributes(clazz) as string[];
+    defaultQueryAttrs = modelDefaultQueryAttributes(clazz) as string[];
   } catch {
     defaultQueryAttrs = [];
   }
@@ -374,7 +379,7 @@ function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[]
     }
   }
 
-  const modelIndexes = Model.indexes(clazz) as Record<
+  const modelIndexes = modelIndexesOf(clazz) as Record<
     string,
     Record<string, any>
   >;
@@ -586,7 +591,7 @@ export function getRequiredMangoIndexShape(
   clazz: Constructor,
   query: MangoQuery
 ): RequiredMangoIndexShape {
-  const tableName = Model.tableName(clazz);
+  const tableName = modelTableName(clazz);
   const modelName = clazz.name;
   const equalityFields = Array.from(getEqualitySelectorFields(query.selector));
   const rangeFields = Array.from(getRangeSelectorFields(query.selector));
@@ -776,7 +781,7 @@ export function attachGeneratedUseIndex(
 }
 
 function shapeTableName(clazz: Constructor): string {
-  return Model.tableName(clazz);
+  return modelTableName(clazz);
 }
 
 export function requireGeneratedUseIndex(

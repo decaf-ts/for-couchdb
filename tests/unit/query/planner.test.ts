@@ -1,6 +1,5 @@
 import { it } from "@decaf-ts/for-testing";
-import { BaseModel, OrderDirection } from "@decaf-ts/core";
-import { Model } from "@decaf-ts/decorator-validation";
+import { BaseModel, index, OrderDirection, table } from "@decaf-ts/core";
 import {
   attachGeneratedUseIndex,
   requireGeneratedUseIndex,
@@ -9,31 +8,23 @@ import {
 import { IndexPlanningError } from "../../../src/errors/IndexPlanningError";
 import { MangoQuery } from "../../../src/types";
 
-class Asset extends BaseModel {}
+@table("assets")
+class Asset extends BaseModel {
+  @index([OrderDirection.ASC], ["createdAt"])
+  owner!: string;
+
+  createdAt!: Date;
+}
+
+@table("assets")
+class AssetWithoutIndexes extends BaseModel {}
 
 describe("query planner", () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  function mockAssetMetadata(indexes: Record<string, any> = {}): void {
-    jest.spyOn(Model, "tableName").mockReturnValue("assets");
-    jest.spyOn(Model, "indexes").mockReturnValue(indexes as any);
-    jest
-      .spyOn(Model, "defaultQueryAttributes")
-      .mockReturnValue([] as any);
-  }
-
   it("attaches generated @index use_index when forceNamedIndexes is enabled", () => {
-    mockAssetMetadata({
-      owner: {
-        index: {
-          directions: [OrderDirection.ASC],
-          compositions: ["createdAt"],
-        },
-      },
-    });
-
     const query: MangoQuery = {
       selector: {
         "??table": "assets",
@@ -59,15 +50,6 @@ describe("query planner", () => {
   });
 
   it("does not attach generated @index use_index when forceNamedIndexes is disabled", () => {
-    mockAssetMetadata({
-      owner: {
-        index: {
-          directions: [OrderDirection.ASC],
-          compositions: ["createdAt"],
-        },
-      },
-    });
-
     const query: MangoQuery = {
       selector: {
         "??table": "assets",
@@ -85,15 +67,6 @@ describe("query planner", () => {
   });
 
   it("preserves an explicit use_index", () => {
-    mockAssetMetadata({
-      owner: {
-        index: {
-          directions: [OrderDirection.ASC],
-          compositions: ["createdAt"],
-        },
-      },
-    });
-
     const query: MangoQuery = {
       selector: {
         "??table": "assets",
@@ -110,8 +83,6 @@ describe("query planner", () => {
   });
 
   it("reverses a composed index declaration from query shape", () => {
-    mockAssetMetadata({});
-
     const query: MangoQuery = {
       selector: {
         "??table": "assets",
@@ -121,7 +92,10 @@ describe("query planner", () => {
       sort: [{ createdAt: "asc" }],
     };
 
-    const suggestion = reverseRequiredShapeToIndexDeclaration(Asset, query);
+    const suggestion = reverseRequiredShapeToIndexDeclaration(
+      AssetWithoutIndexes,
+      query
+    );
 
     expect(suggestion.attribute).toBe("owner");
     expect(suggestion.compositions).toEqual(["createdAt"]);
@@ -131,8 +105,6 @@ describe("query planner", () => {
   });
 
   it("throws an actionable IndexPlanningError when a strict generated index is missing", () => {
-    mockAssetMetadata({});
-
     const query: MangoQuery = {
       selector: {
         "??table": "assets",
@@ -142,12 +114,12 @@ describe("query planner", () => {
       sort: [{ createdAt: "asc" }],
     };
 
-    expect(() => requireGeneratedUseIndex(Asset, query, undefined)).toThrow(
-      IndexPlanningError
-    );
+    expect(() =>
+      requireGeneratedUseIndex(AssetWithoutIndexes, query, undefined)
+    ).toThrow(IndexPlanningError);
 
     try {
-      requireGeneratedUseIndex(Asset, query, undefined);
+      requireGeneratedUseIndex(AssetWithoutIndexes, query, undefined);
     } catch (error) {
       const planningError = error as IndexPlanningError;
       expect(planningError.message).toContain("@index");

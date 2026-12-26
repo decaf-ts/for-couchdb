@@ -1,6 +1,13 @@
 import { it } from "@decaf-ts/for-testing";
 /* eslint-disable @typescript-eslint/no-unused-vars */
-import { BaseModel, Context, PersistenceKeys, pk, table } from "@decaf-ts/core";
+import {
+  BaseModel,
+  Context,
+  PersistenceKeys,
+  pk,
+  table,
+  tableName as getTableName,
+} from "@decaf-ts/core";
 import {
   ConflictError,
   InternalError,
@@ -112,9 +119,9 @@ class TestAdapter extends CouchDBAdapter<any, any, Context<any>> {
   }
 }
 
-const tableName = Model.tableName(CrudHelperItem);
+const modelTableName = getTableName(CrudHelperItem);
 const qualifiedId = (id: string) =>
-  `${tableName}${CouchDBKeys.SEPARATOR}${id}`;
+  `${modelTableName}${CouchDBKeys.SEPARATOR}${id}`;
 
 describe("CouchDBAdapter CRUD protected helpers", () => {
   it("persistDocument assigns metadata on success and returns the model", async () => {
@@ -145,7 +152,7 @@ describe("CouchDBAdapter CRUD protected helpers", () => {
     await expect(
       adapter.persist("insert", CrudHelperItem, "8", {}, async () => ({ ok: false }))
     ).rejects.toThrow(
-      new RegExp(`Failed to insert doc id: 8 in table ${tableName}`)
+      new RegExp(`Failed to insert doc id: 8 in table ${modelTableName}`)
     );
   });
 

@@ -1,4 +1,8 @@
-import { MaybeContextualArg, Repository } from "@decaf-ts/core";
+import {
+  MaybeContextualArg,
+  Repository,
+  tableName as modelTableName,
+} from "@decaf-ts/core";
 import { Model } from "@decaf-ts/decorator-validation";
 import { Constructor } from "@decaf-ts/decoration";
 import type { CouchDBAdapter } from "./adapter";
@@ -172,7 +176,7 @@ export class CouchDBRepository<
       oldMetadata = oldModel ? getMetadata(oldModel) : undefined;
       if (guard && !guard(oldModel as any))
         throw new ConflictError(
-          `Conditional update failed for ${Model.tableName(this.class)} ${pk}`
+          `Conditional update failed for ${modelTableName(this.class)} ${pk}`
         );
 
       if (ctx.get("mergeForUpdate"))

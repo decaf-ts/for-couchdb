@@ -4,6 +4,7 @@ import {
   OrderDirection,
   ViewKey,
   ViewKind,
+  tableName as modelTableName,
 } from "@decaf-ts/core";
 import { DefaultSeparator } from "@decaf-ts/db-decorators";
 import { Metadata } from "@decaf-ts/decoration";
@@ -294,7 +295,7 @@ export function generateViews<M extends Model>(
   ];
 
   models.forEach((m) => {
-    const tableName = Model.tableName(m);
+    const tableName = modelTableName(m);
     const metas = viewKeys.flatMap(([key, kind]) =>
       collectViewMetadata(m, key, kind)
     );
@@ -336,7 +337,7 @@ export function generateViewIndexes<M extends Model>(
   ];
 
   models.forEach((m) => {
-    const tableName = Model.tableName(m);
+    const tableName = modelTableName(m);
     const metas = viewKeys.flatMap(([key, kind]) =>
       collectViewMetadata(m, key, kind)
     );

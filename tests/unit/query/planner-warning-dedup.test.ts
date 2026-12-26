@@ -1,19 +1,13 @@
 import { it } from "@decaf-ts/for-testing";
-import { BaseModel } from "@decaf-ts/core";
-import { Model } from "@decaf-ts/decorator-validation";
+import { BaseModel, table } from "@decaf-ts/core";
 import {
   attachGeneratedUseIndex,
   warnScanProneMangoOperators,
 } from "../../../src/query/planner";
 import { MangoQuery } from "../../../src/types";
 
+@table("shape_warning_table")
 class ShapeWarningModel extends BaseModel {}
-
-function mockModelMetadata(): void {
-  jest.spyOn(Model, "tableName").mockReturnValue("shape_warning_table");
-  jest.spyOn(Model, "indexes").mockReturnValue({} as any);
-  jest.spyOn(Model, "defaultQueryAttributes").mockReturnValue([] as any);
-}
 
 describe("planner warning dedup by redacted selector shape", () => {
   afterEach(() => {
@@ -21,7 +15,6 @@ describe("planner warning dedup by redacted selector shape", () => {
   });
 
   it("dedupes unattachable $or warnings across literal values with the same shape", () => {
-    mockModelMetadata();
     const log = { debug: jest.fn(), warn: jest.fn() };
     const queryA: MangoQuery = {
       selector: {
@@ -68,7 +61,6 @@ describe("planner warning dedup by redacted selector shape", () => {
   });
 
   it("dedupes unattachable $nor warnings across literal values with the same shape", () => {
-    mockModelMetadata();
     const log = { debug: jest.fn(), warn: jest.fn() };
     const queryA: MangoQuery = {
       selector: {
@@ -110,7 +102,6 @@ describe("planner warning dedup by redacted selector shape", () => {
   });
 
   it("treats literal type changes as distinct selector shapes", () => {
-    mockModelMetadata();
     const log = { debug: jest.fn(), warn: jest.fn() };
     const stringQuery: MangoQuery = {
       selector: { $or: [{ typedField: "text-value" }] },
@@ -183,7 +174,6 @@ describe("planner warning dedup by redacted selector shape", () => {
   });
 
   it("bounds the module-level unattachable-index dedup set at 1000 shapes (LRU)", () => {
-    mockModelMetadata();
     const log = { debug: jest.fn(), warn: jest.fn() };
     const queries: MangoQuery[] = Array.from({ length: 1001 }, (_, index) => ({
       selector: {

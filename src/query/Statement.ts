@@ -11,6 +11,9 @@ import {
   Statement,
   UnsupportedError,
   ViewKind,
+  columnName as modelColumnName,
+  defaultQueryAttributes as modelDefaultQueryAttributes,
+  tableName as modelTableName,
 } from "@decaf-ts/core";
 import {
   MangoOperator,
@@ -160,7 +163,7 @@ export class CouchDBStatement<
       attribute === CouchDBKeys.SEQUENCE
     )
       return attribute;
-    return Model.columnName(this.fromSelector, attribute as keyof M);
+    return modelColumnName(this.fromSelector, attribute as keyof M);
   }
 
   protected build(): MangoQuery {
@@ -176,7 +179,7 @@ export class CouchDBStatement<
     }
     const selectors: MangoSelector = {};
     selectors[CouchDBKeys.TABLE] = {};
-    selectors[CouchDBKeys.TABLE] = Model.tableName(this.fromSelector);
+    selectors[CouchDBKeys.TABLE] = modelTableName(this.fromSelector);
     const query: MangoQuery = { selector: selectors };
     if (this.selectSelector)
       query.fields = (this.selectSelector as string[]).map((f) =>
@@ -292,10 +295,10 @@ export class CouchDBStatement<
 
   protected attachDefaultQueryIndex(query: MangoQuery): void {
     if (!this.fromSelector || query.use_index) return;
-    const tableName = Model.tableName(this.fromSelector);
+    const tableName = modelTableName(this.fromSelector);
     let defaultAttrs: string[];
     try {
-      defaultAttrs = Model.defaultQueryAttributes(this.fromSelector) as string[];
+      defaultAttrs = modelDefaultQueryAttributes(this.fromSelector) as string[];
     } catch {
       defaultAttrs = [];
     }
@@ -454,7 +457,7 @@ export class CouchDBStatement<
    */
   protected scopeToTable(rawInput: MangoQuery): MangoQuery {
     if (!this.fromSelector) return rawInput;
-    const tableName = Model.tableName(this.fromSelector);
+    const tableName = modelTableName(this.fromSelector);
     const base =
       rawInput && typeof rawInput === "object" ? rawInput : ({} as MangoQuery);
     const selector = Object.assign(
@@ -574,7 +577,7 @@ export class CouchDBStatement<
     const metas = findViewMetadata(this.fromSelector, kind, attribute);
     if (!metas.length) return undefined;
     const meta = metas[0];
-    const tableName = Model.tableName(this.fromSelector);
+    const tableName = modelTableName(this.fromSelector);
     const viewName = generateViewName(tableName, meta.attribute, kind, meta);
     const ddoc = meta.ddoc || generateDesignDocName(tableName, viewName);
     const options: Record<string, any> = {
@@ -907,7 +910,7 @@ export class CouchDBStatement<
   ): UnsupportedError {
     const decorator = this.decoratorForKind(kind);
     const table = this.fromSelector
-      ? Model.tableName(this.fromSelector)
+      ? modelTableName(this.fromSelector)
       : "<unknown table>";
     const attributeDesc = attribute ? ` on "${attribute}"` : "";
     return new UnsupportedError(
