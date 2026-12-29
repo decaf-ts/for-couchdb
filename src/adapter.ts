@@ -79,6 +79,15 @@ export abstract class CouchDBAdapter<
   CONN,
   C extends Context<any>,
 > extends Adapter<CONF, CONN, MangoQuery, C> {
+  // Index-lifecycle invariant:
+  // _registeredModels remembers models registered via registerModel/ensureIndexes,
+  // including before initialize(), so modelConstructors() unions them with flavour
+  // and alias registrations and each model is indexed once.
+  // _indexPromises coalesces concurrent per-model index work and lets initialize()
+  // and shutdown() await it; _indexedModels records successful completion so later
+  // registrations skip already-indexed models while failures can be retried.
+  // _initialization single-flights concurrent initialize() calls and _initialized
+  // records completion so a later registerModel() queues ensureIndexes(model).
   private readonly _registeredModels = new Set<Constructor<Model>>();
   private readonly _indexedModels = new Set<Constructor<Model>>();
   private readonly _indexPromises = new Map<
@@ -491,11 +500,10 @@ export abstract class CouchDBAdapter<
 
   /**
    * @description Creates indexes for the given models
-   * @summary Abstract method that must be implemented to create database indexes for the specified models. Implementations typically call {@link generateIndexes}, which validates the generated declarations and throws {@link IndexError} when a field is repeated.
+   * @summary Abstract method that must be implemented to create database indexes for the specified models. Implementations typically call {@link generateIndexes}, which normalizes and deduplicates each index's indexed field and composition list on the first pass so generated declarations never repeat a field.
    * @template M - The model type
    * @param {...Constructor<M>} models - The model constructors to create indexes for
    * @return {Promise<void>} A promise that resolves when all indexes are created
-   * @throws {IndexError} Implementations using `generateIndexes` throw when generated indexes contain duplicate fields
    */
   protected abstract index<M extends Model>(
     ...models: Constructor<M>[]

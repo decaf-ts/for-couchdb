@@ -6,7 +6,6 @@ import { CouchDBOperator } from "../query/constants";
 import { CreateIndexRequest } from "../types";
 import { Constructor } from "@decaf-ts/decoration";
 import { generateViewIndexes } from "../views";
-import { IndexError } from "../errors/IndexError";
 
 /**
  * @description Generates a name for a CouchDB index
@@ -61,98 +60,11 @@ export function generateModelIndexName(
 }
 
 /**
- * @description Describes a repeated field inside a generated CouchDB index
- * @summary Identifies the generated index, the repeated field, and the complete field list in which the repetition was detected.
- * @typedef GeneratedIndexDuplicateIssue
- * @property {string} index - The generated index name, design document name, or `<unnamed>` when both are missing
- * @property {string} field - The field that appears more than once in the index field list
- * @property {string[]} fields - The complete field list in which the duplicate was detected
- * @memberOf module:for-couchdb
- */
-export type GeneratedIndexDuplicateIssue = {
-  index: string;
-  field: string;
-  fields: string[];
-};
-
-/**
- * @description Extracts the field name from a generated index field entry
- * @summary Accepts either a plain string field name or a single-key sort object such as `{ createdAt: "asc" }`, returning the first key. Returns `undefined` for unsupported entries or empty objects.
- * @param {unknown} entry - A generated index field entry to resolve
- * @returns {string | undefined} The field name when one can be resolved, `undefined` otherwise
- */
-function indexFieldName(entry: unknown): string | undefined {
-  if (typeof entry === "string") return entry;
-  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-    const keys = Object.keys(entry as Record<string, unknown>);
-    return keys.length ? keys[0] : undefined;
-  }
-  return undefined;
-}
-
-/**
- * @description Finds generated CouchDB indexes with duplicate fields
- * @summary Scans each generated index field list, accepting both string entries and single-key sort objects, and reports every field that appears more than once within the same index. Indexes without a `fields` array are skipped.
- * @param {Array<CreateIndexRequest>} indexes - Generated index declarations to inspect
- * @returns {GeneratedIndexDuplicateIssue[]} One issue per repeated field, or an empty array when all indexes are valid
- * @function findGeneratedIndexIssues
- * @memberOf module:for-couchdb
- */
-export function findGeneratedIndexIssues(
-  indexes: CreateIndexRequest[]
-): GeneratedIndexDuplicateIssue[] {
-  const issues: GeneratedIndexDuplicateIssue[] = [];
-  indexes.forEach((index) => {
-    const rawFields = (index?.index as any)?.fields;
-    if (!Array.isArray(rawFields)) return;
-    const fields = rawFields
-      .map(indexFieldName)
-      .filter((field): field is string => !!field);
-    const seen = new Set<string>();
-    fields.forEach((field) => {
-      if (seen.has(field)) {
-        issues.push({
-          index: index.name ?? index.ddoc ?? "<unnamed>",
-          field,
-          fields,
-        });
-      }
-      seen.add(field);
-    });
-  });
-  return issues;
-}
-
-/**
- * @description Validates generated CouchDB indexes for duplicate fields
- * @summary Calls {@link findGeneratedIndexIssues} and throws an {@link IndexError} listing each offending index and repeated field when any duplicate is found; returns normally when the declarations are valid.
- * @param {Array<CreateIndexRequest>} indexes - Generated index declarations to validate
- * @returns {void}
- * @throws {IndexError} When one or more generated indexes repeat a field
- * @function validateGeneratedIndexes
- * @memberOf module:for-couchdb
- */
-export function validateGeneratedIndexes(
-  indexes: CreateIndexRequest[]
-): void {
-  const issues = findGeneratedIndexIssues(indexes);
-  if (!issues.length) return;
-  const details = issues
-    .map(
-      (issue) =>
-        `${issue.index} repeats field "${issue.field}" in [${issue.fields.join(", ")}]`
-    )
-    .join("; ");
-  throw new IndexError(`Generated CouchDB indexes have duplicate fields: ${details}`);
-}
-
-/**
  * @description Generates CouchDB index configurations for models
- * @summary Creates a set of CouchDB index configurations based on the metadata of the provided models and validates them with {@link validateGeneratedIndexes} before returning, so a composition that repeats the index's own field or duplicates another entry fails fast instead of producing an invalid index declaration.
+ * @summary Creates a set of CouchDB index configurations based on the metadata of the provided models. For each index declaration the indexed field and its compositions are normalized on the first pass into an order-preserving deduplicated field list, and the index name is derived from the normalized composition list, so a composition that repeats the index's own field or another composition field never produces a repeated field and no runtime validation or throw is required.
  * @template M - The model type that extends Model
  * @param {Array<Constructor<M>>} models - Array of model constructors to generate indexes for
  * @return {CreateIndexRequest[]} Array of CouchDB index configurations
- * @throws {IndexError} When a generated index repeats a field
  * @function generateIndexes
  * @memberOf module:for-couchdb
  * @mermaid
@@ -290,7 +202,10 @@ export function generateIndexes<M extends Model>(
         // eslint-disable-next-line prefer-const
         let { directions, compositions } = meta as any;
         compositions = compositions || [];
-        const fieldKeys = [fieldKey, ...(compositions as string[])];
+        const fieldKeys = Array.from(
+          new Set([fieldKey, ...(compositions as string[])])
+        );
+        const normalizedCompositions = fieldKeys.slice(1);
 
         const tableFilter: Record<string, any> = {
           [CouchDBKeys.TABLE]: {
@@ -302,7 +217,7 @@ export function generateIndexes<M extends Model>(
           const name = generateModelIndexName(
             modelTableName,
             fieldKey,
-            compositions as string[],
+            normalizedCompositions,
             suffix as OrderDirection | undefined
           );
 
@@ -357,7 +272,5 @@ export function generateIndexes<M extends Model>(
     indexes[index.name] = index;
   });
 
-  const generated = Object.values(indexes);
-  validateGeneratedIndexes(generated);
-  return generated;
+  return Object.values(indexes);
 }

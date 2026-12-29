@@ -102,6 +102,50 @@ const response = (status: number, body: any): RequestResponse => ({
 const clusterInfo = () => response(200, { cluster: { n: 3 } });
 
 describe("CouchDBAdapter.strictConditionalUpdate", () => {
+  it("advertises conditional update support for CouchDB-family adapters", () => {
+    const adapter = new TestAdapter(
+      "strict-conditional-" + Math.random().toString(36).slice(2)
+    );
+    expect(adapter.supportsConditionalUpdate()).toBe(true);
+  });
+
+  it("resolves concurrent CAS writes to one winner and rejects the stale loser", async () => {
+    const adapter = new TestAdapter(
+      "strict-conditional-" + Math.random().toString(36).slice(2)
+    );
+    let putCount = 0;
+    const request = async (path: string, init: RequestInitLike) => {
+      if (init.method === "GET" && path === "") return clusterInfo();
+      putCount += 1;
+      return putCount === 1
+        ? response(201, { ok: true, rev: "2-winner" })
+        : response(409, {
+            error: "conflict",
+            reason: "Document update conflict.",
+          });
+    };
+    const settled = await Promise.allSettled([
+      adapter.strict(
+        "tasks__1",
+        { _id: "tasks__1", _rev: "1-old", leaseOwner: "worker-a" },
+        request
+      ),
+      adapter.strict(
+        "tasks__1",
+        { _id: "tasks__1", _rev: "1-old", leaseOwner: "worker-b" },
+        request
+      ),
+    ]);
+    const fulfilled = settled.filter((r) => r.status === "fulfilled");
+    const rejected = settled.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(ConflictError);
+    expect(putCount).toBe(2);
+  });
+
   it("writes with write quorum and accepts HTTP 201 as committed", async () => {
     const adapter = new TestAdapter("strict-conditional-" + Math.random().toString(36).slice(2));
     const calls: RequestCall[] = [];

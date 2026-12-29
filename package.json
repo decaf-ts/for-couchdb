@@ -105,7 +105,10 @@
   },
   "main": "./lib/cjs/index.cjs",
   "module": "./lib/esm/index.js",
-  "sideEffects": false,
+  "sideEffects": [
+    "./lib/esm/index.js",
+    "./lib/cjs/index.cjs"
+  ],
   "overrides": {
     "open": "^11.0.4",
     "glob": "^14.0.7",

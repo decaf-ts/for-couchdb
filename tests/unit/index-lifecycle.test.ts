@@ -15,20 +15,63 @@ import { uses } from "@decaf-ts/decoration";
 import { CouchDBAdapter } from "../../src/adapter";
 import type { MangoQuery } from "../../src/types";
 import type { Constructor } from "@decaf-ts/decoration";
-import { IndexError } from "../../src/errors/IndexError";
-import {
-  findGeneratedIndexIssues,
-  generateIndexes,
-  validateGeneratedIndexes,
-} from "../../src/indexes/generator";
+import type { CreateIndexRequest } from "../../src/types";
+import { generateIndexes } from "../../src/indexes/generator";
 import {
   attachGeneratedUseIndex,
   getEqualitySelectorFields,
   warnScanProneMangoOperators,
 } from "../../src/query/planner";
-import { generateViews } from "../../src/views/generator";
+import {
+  generateViews,
+  resolveViewKey,
+} from "../../src/views/generator";
 
 Model.setBuilder(Model.fromModel);
+
+type DuplicateIndexFieldIssue = {
+  index: string;
+  field: string;
+  fields: string[];
+};
+
+function generatedIndexFieldName(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry;
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const keys = Object.keys(entry as Record<string, unknown>);
+    return keys.length ? keys[0] : undefined;
+  }
+  return undefined;
+}
+
+function findDuplicateIndexFields(
+  indexes: CreateIndexRequest[]
+): DuplicateIndexFieldIssue[] {
+  const issues: DuplicateIndexFieldIssue[] = [];
+  indexes.forEach((idx) => {
+    const rawFields = (idx?.index as any)?.fields;
+    if (!Array.isArray(rawFields)) return;
+    const fields = rawFields
+      .map(generatedIndexFieldName)
+      .filter((field): field is string => !!field);
+    const seen = new Set<string>();
+    fields.forEach((field) => {
+      if (seen.has(field)) {
+        issues.push({
+          index: idx.name ?? idx.ddoc ?? "<unnamed>",
+          field,
+          fields,
+        });
+      }
+      seen.add(field);
+    });
+  });
+  return issues;
+}
+
+function expectNoDuplicateIndexFields(indexes: CreateIndexRequest[]): void {
+  expect(findDuplicateIndexFields(indexes)).toEqual([]);
+}
 
 class LifecycleTestAdapter extends CouchDBAdapter<any, any, any> {
   constructor(
@@ -99,9 +142,9 @@ class LifecycleTestAdapter extends CouchDBAdapter<any, any, any> {
 const unique = (prefix: string) =>
   `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-@table("malformed_duplicate_fixture")
+@table("duplicate_composition_fixture")
 @model()
-class MalformedDuplicateFixture extends Model {
+class DuplicateCompositionFixture extends Model {
   @pk()
   id!: string;
 
@@ -109,7 +152,7 @@ class MalformedDuplicateFixture extends Model {
   @index([OrderDirection.ASC], ["status"])
   status!: string;
 
-  constructor(arg?: ModelArg<MalformedDuplicateFixture>) {
+  constructor(arg?: ModelArg<DuplicateCompositionFixture>) {
     super(arg);
   }
 }
@@ -164,20 +207,31 @@ class ViewGenerationFixture extends Model {
   }
 }
 
-describe("generated index validation", () => {
-  it("rejects a generated index whose own field is repeated in its composition", () => {
-    expect(() => generateIndexes([MalformedDuplicateFixture])).toThrow(
-      IndexError
+describe("generated index dedupe and test-only duplicate invariant", () => {
+  it("dedupes a field repeated in its own composition on the first pass", () => {
+    const generated = generateIndexes([DuplicateCompositionFixture]);
+    const table = Model.tableName(DuplicateCompositionFixture);
+
+    const base = generated.find((idx) => idx.name === `${table}_status_index`);
+    expect(base).toBeDefined();
+    expect(base?.index.fields).toEqual(["??table", "status"]);
+    expect(base?.name).not.toMatch(/status.*status/);
+
+    const sorted = generated.find(
+      (idx) => idx.name === `${table}_status_asc_index`
     );
-    expect(() => generateIndexes([MalformedDuplicateFixture])).toThrow(
-      /duplicate fields|repeats field/i
-    );
+    expect(sorted).toBeDefined();
+    expect(sorted?.index.fields).toEqual([
+      { "??table": OrderDirection.ASC },
+      { status: OrderDirection.ASC },
+    ]);
+    expect(sorted?.name).not.toMatch(/status.*status/);
+    expectNoDuplicateIndexFields(generated);
   });
 
   it("accepts fixed webhook-shaped index declarations without duplicate fields", () => {
     const generated = generateIndexes([WebhookShapedFixture]);
-    expect(findGeneratedIndexIssues(generated)).toEqual([]);
-    expect(() => validateGeneratedIndexes(generated)).not.toThrow();
+    expectNoDuplicateIndexFields(generated);
 
     const due = generated.find((idx) =>
       (idx.name || "").includes("status_nextAttemptAt")
@@ -201,7 +255,7 @@ describe("generated index validation", () => {
     ]);
   });
 
-  it("reports the repeated field through findGeneratedIndexIssues", () => {
+  it("test-only duplicate detector flags a repeated field", () => {
     const indexes = [
       {
         name: "custom_duplicate_index",
@@ -213,14 +267,13 @@ describe("generated index validation", () => {
       },
     ] as any;
 
-    const issues = findGeneratedIndexIssues(indexes);
+    const issues = findDuplicateIndexFields(indexes);
     expect(issues).toHaveLength(1);
     expect(issues[0]).toEqual({
       index: "custom_duplicate_index",
       field: "status",
       fields: ["??table", "status", "status"],
     });
-    expect(() => validateGeneratedIndexes(indexes)).toThrow(IndexError);
   });
 
   it("accepts valid generated declarations and object-form sort fields", () => {
@@ -238,8 +291,26 @@ describe("generated index validation", () => {
       },
     ] as any;
 
-    expect(findGeneratedIndexIssues(indexes)).toEqual([]);
-    expect(() => validateGeneratedIndexes(indexes)).not.toThrow();
+    expectNoDuplicateIndexFields(indexes);
+  });
+});
+
+describe("view key normalization", () => {
+  it("dedupes explicit key fields while preserving first-occurrence order", () => {
+    expect(
+      resolveViewKey({
+        key: ["status", "createdAt", "status"],
+      } as any)
+    ).toEqual(["status", "createdAt"]);
+  });
+
+  it("dedupes attribute and composition fields", () => {
+    expect(
+      resolveViewKey({
+        attribute: "status",
+        compositions: ["status", "createdAt", "createdAt"],
+      } as any)
+    ).toEqual(["status", "createdAt"]);
   });
 });
 
@@ -734,6 +805,7 @@ describe("CouchDBAdapter index lifecycle", () => {
     }
 
     adapter.registerModel(RegisteredLifecycleModel as any);
+    adapter.registerModel(RegisteredLifecycleModel as any);
     expect(indexSpy).not.toHaveBeenCalled();
 
     await adapter.initialize();
@@ -771,6 +843,7 @@ describe("CouchDBAdapter index lifecycle", () => {
     await (adapter as any).settleIndexes();
     expect(indexedModels(indexSpy).has(LaterLifecycleModel)).toBe(true);
     expect(indexSpy).toHaveBeenCalledTimes(2);
+    expect(indexSpy.mock.calls[1]).toEqual([LaterLifecycleModel]);
 
     adapter.registerModel(LaterLifecycleModel as any);
     await (adapter as any).settleIndexes();
@@ -866,6 +939,78 @@ describe("CouchDBAdapter index lifecycle", () => {
     release();
     await Promise.all([first, second, shutdownPromise]);
     expect(shutdownResolved).toBe(true);
+    Adapter.unregister(alias);
+  });
+
+  it("coalesces concurrent initialize calls and registerModel during initialization", async () => {
+    const { adapter, alias, indexSpy } = lifecycleAdapter();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    indexSpy.mockImplementation(async () => pending);
+
+    class ConcurrentInitModel extends Model {
+      constructor(arg?: ModelArg<ConcurrentInitModel>) {
+        super(arg);
+      }
+    }
+    class LateDuringInitModel extends Model {
+      constructor(arg?: ModelArg<LateDuringInitModel>) {
+        super(arg);
+      }
+    }
+
+    adapter.registerModel(ConcurrentInitModel as any);
+    const first = adapter.initialize();
+    const second = adapter.initialize();
+    adapter.registerModel(LateDuringInitModel as any);
+
+    expect(indexSpy).toHaveBeenCalledTimes(2);
+    expect(indexedModels(indexSpy)).toEqual(
+      new Set([ConcurrentInitModel, LateDuringInitModel])
+    );
+
+    release();
+    await Promise.all([first, second]);
+    await adapter.initialize();
+    expect(indexSpy).toHaveBeenCalledTimes(2);
+    Adapter.unregister(alias);
+  });
+
+  it("does not mark a failed model as indexed and retries it on a later call", async () => {
+    const { adapter, alias, indexSpy } = lifecycleAdapter();
+    let failNext = true;
+    indexSpy.mockImplementation(async () => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("transient index failure");
+      }
+    });
+    const logger = (adapter as any).log;
+    const errorSpy = jest
+      .spyOn(logger, "error")
+      .mockImplementation(() => logger);
+
+    class RetryLifecycleModel extends Model {
+      constructor(arg?: ModelArg<RetryLifecycleModel>) {
+        super(arg);
+      }
+    }
+
+    adapter.registerModel(RetryLifecycleModel as any);
+    await expect(adapter.initialize()).resolves.toBeUndefined();
+    expect(indexSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("transient index failure")
+    );
+
+    await adapter.ensureIndexes(RetryLifecycleModel as any);
+    expect(indexSpy).toHaveBeenCalledTimes(2);
+
+    await adapter.ensureIndexes(RetryLifecycleModel as any);
+    await adapter.initialize();
+    expect(indexSpy).toHaveBeenCalledTimes(2);
     Adapter.unregister(alias);
   });
 });

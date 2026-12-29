@@ -182,6 +182,30 @@ await repo.deleteAll(readMany.map((u) => u.id));
 
 The repository copies revision metadata back to both returned and source models after CRUD. Always read a document before updating it (or pass a model carrying its metadata) so updates use the current `_rev`.
 
+### Conditional updates
+
+`CouchDBAdapter.supportsConditionalUpdate()` returns `true` for CouchDB-family adapters. To make an update conditional, attach a `CONDITIONAL_UPDATE_GUARD` predicate to the update context. `CouchDBRepository.updatePrefix` freshly reads the stored document and evaluates the guard against it before merge and validation; the returned existing record is passed to the guard, and a `false` result aborts the update with `ConflictError`.
+
+```ts
+import { CONDITIONAL_UPDATE_GUARD, Context } from "@decaf-ts/core";
+import { ConflictError } from "@decaf-ts/db-decorators";
+
+const ctx = new Context().accumulate({
+  [CONDITIONAL_UPDATE_GUARD]: (stored: User) => stored.age < 31,
+});
+
+try {
+  user.age = 31;
+  await repo.update(user, ctx);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    // the stored document no longer matched the guard (or lost the _rev race)
+  }
+}
+```
+
+Guarded remote-HTTP writes also take the strict quorum path: the write uses `w=<cluster.n>` and a `202` response is confirmed by a same-quorum (`r=<quorum>&conflicts=true`) read whose stored `_rev` must match the revision returned by the write, otherwise `ConflictError` is thrown. `_rev` compare-and-swap remains active for every update, so concurrent writers resolve to a single winner and stale writers receive `ConflictError`.
+
 ## Statements and queries
 
 ```ts
@@ -240,11 +264,11 @@ Random access to a later page requires the bookmark from an earlier page (or an 
 ```ts
 import { generateIndexes } from "@decaf-ts/for-couchdb";
 
-const indexes = generateIndexes([User]); // throws IndexError if a generated index repeats a field
+const indexes = generateIndexes([User]); // normalizes/deduplicates the index field and composition list on the first pass
 await adapter.initialize(); // indexes flavour, alias, and registered models idempotently
 ```
 
-`generateIndexes([User])` validates the generated declarations before returning: a composition that repeats the index's own field (or otherwise duplicates a field) throws `IndexError`. Use `findGeneratedIndexIssues(indexes)` to inspect duplicates without throwing, or `validateGeneratedIndexes(indexes)` to validate an existing list.
+`generateIndexes([User])` normalizes and deduplicates each index on the first pass: the indexed field and its `compositions` are combined into an order-preserving field list with duplicates removed, and the generated index name is derived from that normalized composition list. A composition that repeats the index's own field or another composition field therefore never produces a repeated field, and duplicate-field validity is asserted as a test invariant rather than exposed as a public runtime helper.
 
 Repositories register their model with the adapter automatically through `adapter.registerModel(model)`. You can also call `await adapter.ensureIndexes(User, Order)` directly to ensure specific models are indexed at any time, and `adapter.registerModel(User)` to queue indexing after initialization. `initialize()` indexes the union of models registered for the adapter's flavour, its alias, and models registered through these hooks. Index creation is idempotent and coalesced per model, and per-model failures are logged without rejecting `initialize()`. `settleIndexes()` (protected) awaits pending index work before a subclass executes a query. `shutdown()` also awaits pending index settlement (including coalesced index work queued by `registerModel` or `ensureIndexes`) before adapter teardown; if settlement fails, the failure is logged and `shutdown()` still resolves.
 
@@ -454,7 +478,7 @@ testReservedAttributes("_rev"); // truthy: leading underscore is reserved
 
 - **Why does my query throw `IndexPlanningError`?** The planner requires a generated index matching the selector/sort. Add `@index(...)` (or a default query attribute) to the model, or pass `{ forceNamedIndexes: false }` to `Statement` to allow a full scan. `$in` conditions count as equality-like for candidate scoring, but `$or`/`$nor` selectors cannot attach a generated named index and log an actionable warning instead; split them into per-branch queries.
 - **Why can the same query shape warn again after being logged once?** Planner and `raw()` warning dedup is bounded: keys are redacted selector/query shapes retained in a `BoundedWarningDedupSet` of at most `MAX_WARNING_DEDUP_KEYS` (1000) entries with oldest-key eviction. A shape warns once while retained, but after 1000 other distinct shapes evict it, that shape logs again. Dedup keys replace selector literals with type tags (`<string>`, `<number>`, …), so selector values are never written to logs.
-- **Why does `generateIndexes` throw `IndexError`?** A generated index repeats a field (for example an `@index` composition that also lists the decorated property). Remove the duplicate field from the composition so the composite starts after its own field.
+- **What happens if an `@index` composition repeats the indexed field?** `generateIndexes(...)` normalizes and deduplicates the indexed field and composition list on the first pass (preserving order) and derives the index name from the normalized composition list, so the generated index never repeats a field and does not throw.
 - **`CouchDBSequence` does not exist.** Use `adapter.Sequence(...)`; sequence state is stored via core's `SequenceModel`.
 - **`generateIndexName` signature:** package export takes `(nameParts: string[], direction?, compositions?, separator?)`; `generateIndexDoc` takes `(attribute, tableName, compositions?, order?, separator?)`.
 - **Importing errors:** `ConflictError`/`NotFoundError`/`ConnectionError`/`InternalError` come from `@decaf-ts/db-decorators` (or `@decaf-ts/core` for `ConnectionError`), not `@decaf-ts/for-couchdb`. Only index errors come from `for-couchdb`.

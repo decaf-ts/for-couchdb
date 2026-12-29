@@ -41,7 +41,7 @@ The Decaf CouchDB Module is a versatile persistence layer designed to provide se
 
 #### Core Components
 
-1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD plumbing, revision metadata, table-scoped document ids, error translation, statement creation, and initialization of model indexes. Its index lifecycle tracks models registered through the `registerModel` hook or `ensureIndexes(...models)`: `initialize()` indexes the union of `Adapter.models(flavour)`, `Adapter.models(alias)`, and registered models idempotently, coalescing concurrent per-model index work and settling pending promises via `settleIndexes()` before queries run. Index failures are logged per model and do not reject `initialize()`. `shutdown()` awaits pending index settlement before completing adapter teardown; settlement failures there are logged and never thrown. Concrete backends such as `@decaf-ts/for-nano` and `@decaf-ts/for-pouch` extend it; you can extend it yourself for other CouchDB clients.
+1. **CouchDBAdapter**: An abstract base class that provides the foundation for CouchDB database operations. It handles CRUD plumbing, revision metadata, table-scoped document ids, error translation, statement creation, and initialization of model indexes. Its index lifecycle tracks models registered through the `registerModel` hook or `ensureIndexes(...models)`: `initialize()` indexes the union of `Adapter.models(flavour)`, `Adapter.models(alias)`, and registered models idempotently, coalescing concurrent per-model index work and settling pending promises via `settleIndexes()` before queries run. Index failures are logged per model and do not reject `initialize()`. `shutdown()` awaits pending index settlement before completing adapter teardown; settlement failures there are logged and never thrown. It advertises `supportsConditionalUpdate()` as `true`: when an update context carries `CONDITIONAL_UPDATE_GUARD`, `CouchDBRepository.updatePrefix` freshly reads the stored document and evaluates the guard before merge/validation, throwing `ConflictError` on rejection; guarded remote-HTTP writes use a strict `cluster.n` write quorum with a `202` same-quorum `_rev` confirmation read, while `_rev` compare-and-swap rejects concurrent writers with a single winner. Concrete backends such as `@decaf-ts/for-nano` and `@decaf-ts/for-pouch` extend it; you can extend it yourself for other CouchDB clients.
 
 2. **Query System**: A powerful query builder with support for CouchDB's Mango queries:
    - **CouchDBStatement**: Provides a fluent interface for building type-safe Mango queries. Scalar, distinct, average, and `groupBy` aggregates compile to server-side view queries when their filters can be expressed as view key constraints; otherwise they use an explicit bounded paginated Mango fallback controlled by `aggregateFallback`, `aggregateMaxDocs`, and `aggregatePageSize` (see **Aggregate views** below).
@@ -51,7 +51,7 @@ The Decaf CouchDB Module is a versatile persistence layer designed to provide se
    - **Warning Redaction and Deduplication**: `redactSelectorShape(...)` reduces a Mango selector to a value-free structural shape, replacing literal leaves with type tags (`<string>`, `<number>`, `<boolean>`, `<null>`, `<date>`, `<regexp>`, `<bigint>`, plus `<circular>`/`<max-depth>`/`<truncated>` placeholders for pathological input) while preserving object keys and array structure. `buildRedactedMangoWarningDetails(...)` builds the redacted `{ warning, selector, sort, use_index, fields, limit, skip }` details and stable dedup key used by Nano/Pouch `raw()` warnings; `safeJsonStringify(...)` serializes without throwing (`<bigint>` placeholder, `<unserializable>` on failure). `BoundedWarningDedupSet` tracks recently seen keys up to a limit (default `MAX_WARNING_DEDUP_KEYS = 1000`, refreshing recency on repeats and evicting the oldest key when full) so warning dedup stays memory-bounded. All five are exported from the package root (`src/query/redact.ts`, re-exported via `src/query/index.ts`).
 
 3. **Indexing**: Tools for creating and managing CouchDB indexes:
-   - **Index Generation**: Automatically generates appropriate index configurations based on model metadata and validates them with `validateGeneratedIndexes(...)`. `generateIndexes(...)` throws `IndexError` when an index repeats a field; `findGeneratedIndexIssues(...)` reports the offending index, field, and field list without throwing.
+   - **Index Generation**: Automatically generates appropriate index configurations based on model metadata. `generateIndexes(...)` normalizes and deduplicates each index's indexed field and composition list on the first pass (preserving order) and derives the index name from the normalized composition list, so a generated index never repeats a field. Duplicate-field validity is checked as a test invariant rather than through a public runtime helper.
    - **Index Management**: Utilities for creating and maintaining indexes
 
 4. **Sequence support**: `for-couchdb` does not ship a dedicated `CouchDBSequence` class. `adapter.Sequence(...)` uses core's repository-backed `Sequence` implementation, which stores sequence state as documents in the backend database.
@@ -259,6 +259,30 @@ await repo.deleteAll(readMany.map((u) => u.id));
 
 The repository copies revision metadata back to both returned and source models after CRUD. Always read a document before updating it (or pass a model carrying its metadata) so updates use the current `_rev`.
 
+### Conditional updates
+
+`CouchDBAdapter.supportsConditionalUpdate()` returns `true` for CouchDB-family adapters. To make an update conditional, attach a `CONDITIONAL_UPDATE_GUARD` predicate to the update context. `CouchDBRepository.updatePrefix` freshly reads the stored document and evaluates the guard against it before merge and validation; the returned existing record is passed to the guard, and a `false` result aborts the update with `ConflictError`.
+
+```ts
+import { CONDITIONAL_UPDATE_GUARD, Context } from "@decaf-ts/core";
+import { ConflictError } from "@decaf-ts/db-decorators";
+
+const ctx = new Context().accumulate({
+  [CONDITIONAL_UPDATE_GUARD]: (stored: User) => stored.age < 31,
+});
+
+try {
+  user.age = 31;
+  await repo.update(user, ctx);
+} catch (error) {
+  if (error instanceof ConflictError) {
+    // the stored document no longer matched the guard (or lost the _rev race)
+  }
+}
+```
+
+Guarded remote-HTTP writes also take the strict quorum path: the write uses `w=<cluster.n>` and a `202` response is confirmed by a same-quorum (`r=<quorum>&conflicts=true`) read whose stored `_rev` must match the revision returned by the write, otherwise `ConflictError` is thrown. `_rev` compare-and-swap remains active for every update, so concurrent writers resolve to a single winner and stale writers receive `ConflictError`.
+
 ## Statements and queries
 
 ```ts
@@ -317,11 +341,11 @@ Random access to a later page requires the bookmark from an earlier page (or an 
 ```ts
 import { generateIndexes } from "@decaf-ts/for-couchdb";
 
-const indexes = generateIndexes([User]); // throws IndexError if a generated index repeats a field
+const indexes = generateIndexes([User]); // normalizes/deduplicates the index field and composition list on the first pass
 await adapter.initialize(); // indexes flavour, alias, and registered models idempotently
 ```
 
-`generateIndexes([User])` validates the generated declarations before returning: a composition that repeats the index's own field (or otherwise duplicates a field) throws `IndexError`. Use `findGeneratedIndexIssues(indexes)` to inspect duplicates without throwing, or `validateGeneratedIndexes(indexes)` to validate an existing list.
+`generateIndexes([User])` normalizes and deduplicates each index on the first pass: the indexed field and its `compositions` are combined into an order-preserving field list with duplicates removed, and the generated index name is derived from that normalized composition list. A composition that repeats the index's own field or another composition field therefore never produces a repeated field, and duplicate-field validity is asserted as a test invariant rather than exposed as a public runtime helper.
 
 Repositories register their model with the adapter automatically through `adapter.registerModel(model)`. You can also call `await adapter.ensureIndexes(User, Order)` directly to ensure specific models are indexed at any time, and `adapter.registerModel(User)` to queue indexing after initialization. `initialize()` indexes the union of models registered for the adapter's flavour, its alias, and models registered through these hooks. Index creation is idempotent and coalesced per model, and per-model failures are logged without rejecting `initialize()`. `settleIndexes()` (protected) awaits pending index work before a subclass executes a query. `shutdown()` also awaits pending index settlement (including coalesced index work queued by `registerModel` or `ensureIndexes`) before adapter teardown; if settlement fails, the failure is logged and `shutdown()` still resolves.
 
@@ -531,7 +555,7 @@ testReservedAttributes("_rev"); // truthy: leading underscore is reserved
 
 - **Why does my query throw `IndexPlanningError`?** The planner requires a generated index matching the selector/sort. Add `@index(...)` (or a default query attribute) to the model, or pass `{ forceNamedIndexes: false }` to `Statement` to allow a full scan. `$in` conditions count as equality-like for candidate scoring, but `$or`/`$nor` selectors cannot attach a generated named index and log an actionable warning instead; split them into per-branch queries.
 - **Why can the same query shape warn again after being logged once?** Planner and `raw()` warning dedup is bounded: keys are redacted selector/query shapes retained in a `BoundedWarningDedupSet` of at most `MAX_WARNING_DEDUP_KEYS` (1000) entries with oldest-key eviction. A shape warns once while retained, but after 1000 other distinct shapes evict it, that shape logs again. Dedup keys replace selector literals with type tags (`<string>`, `<number>`, …), so selector values are never written to logs.
-- **Why does `generateIndexes` throw `IndexError`?** A generated index repeats a field (for example an `@index` composition that also lists the decorated property). Remove the duplicate field from the composition so the composite starts after its own field.
+- **What happens if an `@index` composition repeats the indexed field?** `generateIndexes(...)` normalizes and deduplicates the indexed field and composition list on the first pass (preserving order) and derives the index name from the normalized composition list, so the generated index never repeats a field and does not throw.
 - **`CouchDBSequence` does not exist.** Use `adapter.Sequence(...)`; sequence state is stored via core's `SequenceModel`.
 - **`generateIndexName` signature:** package export takes `(nameParts: string[], direction?, compositions?, separator?)`; `generateIndexDoc` takes `(attribute, tableName, compositions?, order?, separator?)`.
 - **Importing errors:** `ConflictError`/`NotFoundError`/`ConnectionError`/`InternalError` come from `@decaf-ts/db-decorators` (or `@decaf-ts/core` for `ConnectionError`), not `@decaf-ts/for-couchdb`. Only index errors come from `for-couchdb`.

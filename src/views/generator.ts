@@ -96,18 +96,32 @@ function buildAuthGuard(
     .join(" || ");
 }
 
+/**
+ * @description Normalizes view key fields
+ * @summary Resolves the view `key`, `attribute`, and `compositions` metadata into an ordered list of key field names, coerces each field to a string, and removes duplicates while preserving first-occurrence order so view naming, map generation, and view index generation never repeat a key field.
+ * @param {ViewKey} [key] - Explicit view key metadata
+ * @param {string} [attr] - The decorated attribute when no explicit key is provided
+ * @param {string[]} [compositions] - Optional composition fields appended to the attribute
+ * @returns {string[]} The deduplicated, ordered key field names
+ */
 function normalizeKey(
   key?: ViewKey,
   attr?: string,
   compositions?: string[]
 ): string[] {
-  if (!key) return attr ? [attr, ...(compositions || [])] : compositions || [];
-  return Array.isArray(key) ? key : [key];
+  const resolved = !key
+    ? attr
+      ? [attr, ...(compositions || [])]
+      : compositions || []
+    : Array.isArray(key)
+      ? key
+      : [key];
+  return Array.from(new Set(resolved.map(String)));
 }
 
 /**
  * @description Resolves the key fields emitted by a view metadata definition
- * @summary Normalizes the view's `key`, `attribute`, and `compositions` metadata into the ordered list of key field names using the same resolution as view naming and map generation. When `key` is absent the key is `[attribute, ...compositions]`, a string key becomes a single-element list, and an explicit array key is used as-is; every field is coerced to a string.
+ * @summary Normalizes the view's `key`, `attribute`, and `compositions` metadata into the ordered list of key field names using the same resolution as view naming and map generation. When `key` is absent the key is `[attribute, ...compositions]`, a string key becomes a single-element list, and an explicit array key is used as the source list; every field is coerced to a string and duplicate fields are removed while preserving first-occurrence order.
  * @param {Pick<CouchDBViewMetadata, "key" | "attribute" | "compositions">} meta - The view metadata whose key fields are resolved
  * @returns {string[]} The ordered view key field names
  * @function resolveViewKey
