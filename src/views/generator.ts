@@ -4,7 +4,6 @@ import {
   OrderDirection,
   ViewKey,
   ViewKind,
-  tableName as modelTableName,
 } from "@decaf-ts/core";
 import { DefaultSeparator } from "@decaf-ts/db-decorators";
 import { Metadata } from "@decaf-ts/decoration";
@@ -106,6 +105,22 @@ function normalizeKey(
   return Array.isArray(key) ? key : [key];
 }
 
+/**
+ * @description Resolves the key fields emitted by a view metadata definition
+ * @summary Normalizes the view's `key`, `attribute`, and `compositions` metadata into the ordered list of key field names using the same resolution as view naming and map generation. When `key` is absent the key is `[attribute, ...compositions]`, a string key becomes a single-element list, and an explicit array key is used as-is; every field is coerced to a string.
+ * @param {Pick<CouchDBViewMetadata, "key" | "attribute" | "compositions">} meta - The view metadata whose key fields are resolved
+ * @returns {string[]} The ordered view key field names
+ * @function resolveViewKey
+ * @memberOf module:for-couchdb
+ */
+export function resolveViewKey(
+  meta: Pick<CouchDBViewMetadata, "key" | "attribute" | "compositions">
+): string[] {
+  return normalizeKey(meta.key, meta.attribute, meta.compositions).map((key) =>
+    String(key)
+  );
+}
+
 function buildEmitKey(
   key: ViewKey | undefined,
   attr: string,
@@ -200,6 +215,16 @@ function normalizeViewMetadata(
   return { map, reduce };
 }
 
+/**
+ * @description Generates the canonical CouchDB view name for a model view.
+ * @summary Generates the canonical CouchDB view name for a model view.
+ * @param {any} tableName - The tableName input.
+ * @param {any} attr - The attr input.
+ * @param {any} kind - The kind input.
+ * @param {any} meta - The meta input.
+ * @param {any} separator - The separator input.
+ * @returns {any} The resulting value.
+ */
 export function generateViewName(
   tableName: string,
   attr: string,
@@ -212,6 +237,14 @@ export function generateViewName(
   return parts.join(separator).replace(/\s+/g, "_");
 }
 
+/**
+ * @description Generates the design document name for a model's views.
+ * @summary Generates the design document name for a model's views.
+ * @param {any} tableName - The tableName input.
+ * @param {any} viewName - The viewName input.
+ * @param {any} separator - The separator input.
+ * @returns {any} The resulting value.
+ */
 export function generateDesignDocName(
   tableName: string,
   viewName: string,
@@ -220,6 +253,14 @@ export function generateDesignDocName(
   return [tableName, viewName, CouchDBKeys.DDOC].join(separator);
 }
 
+/**
+ * @description Finds view metadata for a model section and view name.
+ * @summary Finds view metadata for a model section and view name.
+ * @param {any} model - The model input.
+ * @param {any} kind - The kind input.
+ * @param {any} attribute - The attribute input.
+ * @returns {any} The resulting value.
+ */
 export function findViewMetadata<M extends Model>(
   model: Constructor<M>,
   kind: ViewKind,
@@ -249,6 +290,14 @@ export function findViewMetadata<M extends Model>(
   });
 }
 
+/**
+ * @description Collects all view metadata declared on a model constructor.
+ * @summary Collects all view metadata declared on a model constructor.
+ * @param {any} model - The model input.
+ * @param {any} key - The key input.
+ * @param {any} kind - The kind input.
+ * @returns {any} The resulting value.
+ */
 export function collectViewMetadata(
   model: Constructor<Model>,
   key: Operator,
@@ -295,7 +344,7 @@ export function generateViews<M extends Model>(
   ];
 
   models.forEach((m) => {
-    const tableName = modelTableName(m);
+    const tableName = Model.tableName(m);
     const metas = viewKeys.flatMap(([key, kind]) =>
       collectViewMetadata(m, key, kind)
     );
@@ -321,6 +370,12 @@ export function generateViews<M extends Model>(
   return Object.values(viewDocs);
 }
 
+/**
+ * @description Generates view index declarations for the provided models.
+ * @summary Generates view index declarations for the provided models.
+ * @param {any} models - The models input.
+ * @returns {any} The resulting value.
+ */
 export function generateViewIndexes<M extends Model>(
   models: Constructor<M>[]
 ): CreateIndexRequest[] {
@@ -337,7 +392,7 @@ export function generateViewIndexes<M extends Model>(
   ];
 
   models.forEach((m) => {
-    const tableName = modelTableName(m);
+    const tableName = Model.tableName(m);
     const metas = viewKeys.flatMap(([key, kind]) =>
       collectViewMetadata(m, key, kind)
     );
@@ -370,6 +425,12 @@ export function generateViewIndexes<M extends Model>(
   return Object.values(indexes);
 }
 
+/**
+ * @description Builds the definition of a view index from its metadata.
+ * @summary Builds the definition of a view index from its metadata.
+ * @param {any} meta - The meta input.
+ * @returns {any} The resulting value.
+ */
 export function viewIndexDefinition(
   meta: CouchDBViewMetadata
 ): ViewIndexDefinition {

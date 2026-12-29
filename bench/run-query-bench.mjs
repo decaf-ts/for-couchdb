@@ -178,9 +178,15 @@ const selfChecks = {
   "aggregate.sumFiltered.selector": JSON.stringify(
     builtQueries["statement.aggregate.sumFiltered"].selector
   ).includes('"$gt":5000'),
-  "aggregate.groupBy.table": JSON.stringify(
-    builtQueries["statement.aggregate.groupBy"].selector
-  ).includes('"bench_items_couchdb"'),
+  "aggregate.groupBy.view": (() => {
+    const query = builtQueries["statement.aggregate.groupBy"];
+    return (
+      query.aggregate === true &&
+      query.aggregateInfo?.kind === "groupBy" &&
+      query.aggregateInfo?.descriptor?.view?.includes("bench_items_couchdb") &&
+      query.aggregateInfo?.descriptor?.view?.includes("bucket")
+    );
+  })(),
 };
 
 const failedChecks = Object.entries(selfChecks)

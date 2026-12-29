@@ -298,6 +298,47 @@ const viewIndexes = generateViewIndexes([Invoice]);
 
 View decorators accept `CouchDBViewOptions` (`name`, `ddoc`, `compositions`, `returnDocs`, `auth`, `map`, `reduce`, `value`) and aggregate options add `condition`/`value` as applicable. `groupBy` defaults `returnDocs` to `true`. `generateViews(...)` and `generateViewIndexes(...)` emit no console output.
 
+### Aggregate view compilation
+
+Filtered scalar (`count`, `sum`, `min`, `max`), `distinct`, and `avg` aggregates compile to server-side view reducer queries when the query filter matches the view's map `condition` or constrains the view's leading key. `avg(...)` uses the attribute's `@sum` and `@count` views. The compilable filter forms are `EQUAL`, a single-item `IN`, `STARTS_WITH`, `BETWEEN`, `>=`, `<=`, `<`, and `>` on composite keys. Contradictory ranges—such as `BETWEEN` with `min > max`, or an equality outside an inclusive range—and an empty `IN` return the aggregate's empty result shape without querying or scanning (`0` for `count`/`sum`/`avg`, `[]` or `0` for `distinct`/count-distinct, `null` for `min`/`max`, and `{}` for `groupBy`).
+
+A filter that cannot be mapped to the view key uses the fallback instead: multi-value `IN`, `>` on a single-key view, unsupported operators, a filter on a non-leading key, a raw string map condition, or a view condition the query filter does not cover. No aggregate silently performs an unbounded full download.
+
+### `groupBy` and safe grouping
+
+`groupBy` prefers the `@groupBy` view queried with `reduce: false` when the view is eligible: it has no custom `map`, emits documents rather than a custom `value`, preserves `returnDocs` semantics, and the query filter is compilable. Otherwise it uses the same bounded paginated Mango fallback. Both grouping paths accumulate groups in a `Map` and return a normal-prototype object with own enumerable data properties, so group keys such as `__proto__`, `constructor`, `toString`, and `hasOwnProperty` are stored safely without prototype pollution.
+
+### Fallback bounds and flags
+
+A manual aggregate or `groupBy` fallback pages through matching documents in `aggregatePageSize` pages (default `1000`), honors statement `skip`/`limit`, follows CouchDB bookmarks when returned, ignores PouchDB's hardcoded `bookmark: "nil"` sentinel (falling back to `skip` pagination), and throws `QueryError` when the match count would exceed `aggregateMaxDocs` (default `50000`). The same `aggregateMaxDocs` guard caps rows read from a `reduce: false` view or `groupBy` view. Values of `0`, negative numbers, or `Infinity` disable the guard.
+
+Configure aggregate execution through `CouchDBFlags` (mirrored on `NanoFlags` and `PouchFlags`):
+
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `aggregateFallback?: "paged" \| "error"` | `"paged"` | `"paged"` runs the bounded paginated Mango fallback. `"error"` throws `QueryError` before any manual aggregate scan. |
+| `aggregateMaxDocs?: number` | `50000` | Maximum documents/rows a manual scan or `reduce: false` view/`groupBy` fetch may read before failing with `QueryError`. `0`, negative, or `Infinity` disables the guard. |
+| `aggregatePageSize?: number` | `1000` | Page size for `skip`/`limit` pagination in the manual fallback. Non-positive or non-finite values fall back to the default. |
+
+```ts
+const strictStatement = adapter.Statement<Invoice>({
+  aggregateFallback: "error",
+  aggregateMaxDocs: 10_000,
+  aggregatePageSize: 500,
+});
+
+// Or apply the flags through a repository proxy
+const boundedRepo = repo.override({
+  aggregateFallback: "paged",
+  aggregateMaxDocs: 10_000,
+  aggregatePageSize: 500,
+});
+```
+
+When a manual aggregate or `groupBy` fallback is selected, `Statement.build` emits a deduplicated, bounded `warnManualAggregateScan` warning naming the model, aggregate kind, attribute, reason, effective guard (or that it is disabled), page size when bounded, and an actionable `manualAggregateViewHint`. The hint names the view decorator to declare (for example `@count(...)` or `@groupBy({ ... })`) and, for filtered aggregates, says to add an equivalent condition to the view metadata or constrain the filter to the view leading key.
+
+`FabricStatement` overrides `supportsViewAggregation()` to return `false`, so Fabric contract aggregation always uses manual aggregation because the contract adapter has no view aggregation support.
+
 ## Sequences
 
 ```ts

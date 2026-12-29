@@ -207,6 +207,10 @@ export interface MangoQuery {
   execution_stats?: boolean;
 }
 
+/**
+ * @description Row returned by a CouchDB view query.
+ * @summary Row returned by a CouchDB view query.
+ */
 export interface ViewRow<D = any> {
   id?: string;
   key?: any;
@@ -214,16 +218,52 @@ export interface ViewRow<D = any> {
   doc?: D;
 }
 
+/**
+ * @description Response returned by a CouchDB view query.
+ * @summary Response returned by a CouchDB view query.
+ */
 export interface ViewResponse<D = any> {
   total_rows?: number;
   offset?: number;
   rows: ViewRow<D>[];
 }
 
+/**
+ * @description Strategy for aggregates that cannot be served by a CouchDB view
+ * @summary `"paged"` runs a bounded paginated Mango document scan, while `"error"` rejects the aggregate with a `QueryError` before any manual scan happens.
+ * @typedef {("paged"|"error")} CouchDBAggregateFallback
+ * @memberOf module:for-couchdb
+ */
+export type CouchDBAggregateFallback = "paged" | "error";
+
+/**
+ * @description CouchDB adapter flags
+ * @summary Extends the base adapter flags with CouchDB query-planning and aggregate fallback options.
+ * @interface CouchDBFlags
+ * @memberOf module:for-couchdb
+ */
 export interface CouchDBFlags extends Partial<AdapterFlags> {
   /**
    * When true, non-default Mango queries try to attach a generated named index.
    * Default-query index selection remains unchanged.
    */
   forceNamedIndexes?: boolean;
+  /**
+   * @description Fallback strategy for aggregates and `groupBy` queries that cannot be served by a view
+   * @summary `"paged"` (the default) runs a bounded paginated Mango document scan; `"error"` throws a `QueryError` before any manual scan occurs.
+   * @default "paged"
+   */
+  aggregateFallback?: CouchDBAggregateFallback;
+  /**
+   * @description Maximum number of documents a manual aggregate or groupBy scan may read
+   * @summary Defaults to `50000`. Values of `0`, negative values, or `Infinity` disable the guard, so the manual scan is not bounded by document count.
+   * @default 50000
+   */
+  aggregateMaxDocs?: number;
+  /**
+   * @description Page size used while paging through documents in a manual aggregate or groupBy scan
+   * @summary Defaults to `1000`; must be a positive finite number.
+   * @default 1000
+   */
+  aggregatePageSize?: number;
 }

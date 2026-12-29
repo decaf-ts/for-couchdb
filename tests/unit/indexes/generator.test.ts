@@ -6,7 +6,6 @@ import {
   OrderDirection,
   pk,
   table,
-  tableName,
 } from "@decaf-ts/core";
 import { Model, model, ModelArg } from "@decaf-ts/decorator-validation";
 import { uses } from "@decaf-ts/decoration";
@@ -129,7 +128,7 @@ describe("generateIndexes", () => {
       }
     }
 
-    const modelTableName = tableName(RealCompositeIndexModel);
+    const modelTableName = Model.tableName(RealCompositeIndexModel);
     const indexes = generateIndexes([RealCompositeIndexModel]);
     const names = indexes.map((idx) => idx.name);
 

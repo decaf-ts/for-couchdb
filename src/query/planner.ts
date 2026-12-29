@@ -1,11 +1,6 @@
-import {
-  OrderDirection,
-  defaultQueryAttributes as modelDefaultQueryAttributes,
-  indexes as modelIndexesOf,
-  tableName as modelTableName,
-} from "@decaf-ts/core";
-import { Constructor } from "@decaf-ts/decoration";
+import { OrderDirection } from "@decaf-ts/core";
 import { Model } from "@decaf-ts/decorator-validation";
+import { Constructor } from "@decaf-ts/decoration";
 import { CouchDBKeys } from "../constants";
 import { CouchDBGroupOperator, CouchDBOperator } from "./constants";
 import { MangoQuery, MangoSelector, SortOrder } from "../types";
@@ -21,6 +16,10 @@ import {
   safeJsonStringify,
 } from "./redact";
 
+/**
+ * @description Candidate Mango index considered by the query planner.
+ * @summary Candidate Mango index considered by the query planner.
+ */
 export type MangoIndexCandidate = {
   name: string;
   ddoc: string;
@@ -29,16 +28,28 @@ export type MangoIndexCandidate = {
   source: "table" | "defaultQuery" | "index";
 };
 
-export type MangoIndexResolution = {
+/**
+ * @description Result of resolving a usable Mango index for a query.
+ * @summary Result of resolving a usable Mango index for a query.
+ */
+export interface MangoIndexResolution {
   candidate: MangoIndexCandidate;
   use_index: string | [string, string];
-};
+}
 
+/**
+ * @description Diagnostic log collected while planning a Mango query.
+ * @summary Diagnostic log collected while planning a Mango query.
+ */
 export type MangoPlannerLog = {
   debug?: (message: string) => void;
   warn?: (message: string) => void;
 };
 
+/**
+ * @description Normalized description of a required Mango index.
+ * @summary Normalized description of a required Mango index.
+ */
 export type RequiredMangoIndexShape = {
   tableName: string;
   modelName: string;
@@ -49,6 +60,10 @@ export type RequiredMangoIndexShape = {
   requiredFields: string[];
 };
 
+/**
+ * @description Index declaration produced from a reversed sort requirement.
+ * @summary Index declaration produced from a reversed sort requirement.
+ */
 export type ReversedIndexDeclaration = {
   attribute: string;
   compositions: string[];
@@ -126,6 +141,12 @@ function selectorContainsOperator(node: any, operator: string): boolean {
   );
 }
 
+/**
+ * @description Normalizes a Mango sort field into its canonical form.
+ * @summary Normalizes a Mango sort field into its canonical form.
+ * @param {any} entry - The entry input.
+ * @returns {any} The resulting value.
+ */
 export function normalizeSortField(
   entry: SortOrder
 ): { field: string; direction?: OrderDirection } | undefined {
@@ -146,6 +167,12 @@ export function normalizeSortField(
   };
 }
 
+/**
+ * @description Extracts sort field names from a Mango sort specification.
+ * @summary Extracts sort field names from a Mango sort specification.
+ * @param {any} query - The query input.
+ * @returns {any} The resulting value.
+ */
 export function getSortFields(query: MangoQuery): string[] {
   return (query.sort || [])
     .map(normalizeSortField)
@@ -153,6 +180,12 @@ export function getSortFields(query: MangoQuery): string[] {
     .map((entry) => entry!.field);
 }
 
+/**
+ * @description Returns the direction for a Mango sort field.
+ * @summary Returns the direction for a Mango sort field.
+ * @param {any} query - The query input.
+ * @returns {any} The resulting value.
+ */
 export function getSortDirection(
   query: MangoQuery
 ): OrderDirection | undefined {
@@ -211,6 +244,12 @@ export function getEqualitySelectorFields(
   return fields;
 }
 
+/**
+ * @description Collects fields used in range selectors of a Mango query.
+ * @summary Collects fields used in range selectors of a Mango query.
+ * @param {any} selector - The selector input.
+ * @returns {any} The resulting value.
+ */
 export function getRangeSelectorFields(
   selector: MangoSelector = {}
 ): Set<string> {
@@ -337,7 +376,7 @@ function isCandidateUsableForQuery(
 }
 
 function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[] {
-  const tableName = modelTableName(clazz);
+  const tableName = Model.tableName(clazz);
   const candidates: MangoIndexCandidate[] = [];
 
   const tableIndexName = generateIndexName([CouchDBKeys.TABLE]);
@@ -350,7 +389,7 @@ function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[]
 
   let defaultQueryAttrs: string[];
   try {
-    defaultQueryAttrs = modelDefaultQueryAttributes(clazz) as string[];
+    defaultQueryAttrs = Model.defaultQueryAttributes(clazz) as string[];
   } catch {
     defaultQueryAttrs = [];
   }
@@ -379,7 +418,7 @@ function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[]
     }
   }
 
-  const modelIndexes = modelIndexesOf(clazz) as Record<
+  const modelIndexes = Model.indexes(clazz) as Record<
     string,
     Record<string, any>
   >;
@@ -432,12 +471,25 @@ function collectGeneratedIndexEntries(clazz: Constructor): MangoIndexCandidate[]
   return candidates;
 }
 
+/**
+ * @description Builds candidate generated indexes for a collection model.
+ * @summary Builds candidate generated indexes for a collection model.
+ * @param {any} clazz - The clazz input.
+ * @returns {any} The resulting value.
+ */
 export function buildGeneratedIndexCandidates(
   clazz: Constructor
 ): MangoIndexCandidate[] {
   return collectGeneratedIndexEntries(clazz);
 }
 
+/**
+ * @description Finds a generated index candidate by its name.
+ * @summary Finds a generated index candidate by its name.
+ * @param {any} clazz - The clazz input.
+ * @param {any} expectedName - The expectedName input.
+ * @returns {any} The resulting value.
+ */
 export function findGeneratedIndexCandidateByName(
   clazz: Constructor,
   expectedName: string
@@ -587,11 +639,18 @@ export function resolveGeneratedIndexForQuery(
   };
 }
 
+/**
+ * @description Returns the normalized shape of a required Mango index.
+ * @summary Returns the normalized shape of a required Mango index.
+ * @param {any} clazz - The clazz input.
+ * @param {any} query - The query input.
+ * @returns {any} The resulting value.
+ */
 export function getRequiredMangoIndexShape(
   clazz: Constructor,
   query: MangoQuery
 ): RequiredMangoIndexShape {
-  const tableName = modelTableName(clazz);
+  const tableName = Model.tableName(clazz);
   const modelName = clazz.name;
   const equalityFields = Array.from(getEqualitySelectorFields(query.selector));
   const rangeFields = Array.from(getRangeSelectorFields(query.selector));
@@ -626,6 +685,13 @@ export function getRequiredMangoIndexShape(
   };
 }
 
+/**
+ * @description Converts a required index shape into an index declaration.
+ * @summary Converts a required index shape into an index declaration.
+ * @param {any} clazz - The clazz input.
+ * @param {any} query - The query input.
+ * @returns {any} The resulting value.
+ */
 export function reverseRequiredShapeToIndexDeclaration(
   clazz: Constructor,
   query: MangoQuery
@@ -781,9 +847,18 @@ export function attachGeneratedUseIndex(
 }
 
 function shapeTableName(clazz: Constructor): string {
-  return modelTableName(clazz);
+  return Model.tableName(clazz);
 }
 
+/**
+ * @description Enforces that a query uses an appropriate generated index.
+ * @summary Enforces that a query uses an appropriate generated index.
+ * @param {any} clazz - The clazz input.
+ * @param {any} query - The query input.
+ * @param {any} log - The log input.
+ * @param {any} options - The options input.
+ * @returns {any} The resulting value.
+ */
 export function requireGeneratedUseIndex(
   clazz: Constructor,
   query: MangoQuery,
@@ -803,6 +878,93 @@ export function requireGeneratedUseIndex(
 const REPORTED_SCAN_PRONE = new BoundedWarningDedupSet(
   MAX_WARNING_DEDUP_KEYS
 );
+
+const REPORTED_MANUAL_AGGREGATE = new BoundedWarningDedupSet(
+  MAX_WARNING_DEDUP_KEYS
+);
+
+/**
+ * @description Builds a planner hint for a manually scanned aggregate
+ * @summary Produces an actionable message explaining that a CouchDB aggregate or `groupBy` could not be served by a server-side view/reduce and which decorator metadata would let CouchDB compute it, using `@groupBy({ ... })` for groupBy, `@sum()` plus `@count()` for average, and `@<kind>(...)` otherwise. When the query was filtered, the hint also suggests matching the view metadata condition or constraining the filter to the view leading key.
+ * @param {Constructor} [clazz] - The model constructor being aggregated
+ * @param {string} kind - The aggregate kind (for example `count`, `sum`, `distinct`, `avg`, or `groupBy`)
+ * @param {string} [attribute] - The aggregated attribute, or `<attribute>` when unknown
+ * @param {Object} [options={}] - Hint options
+ * @param {boolean} [options.filtered] - Whether the query carries a where filter
+ * @param {string} [options.reason] - Why the server-side view path was unavailable
+ * @returns {string} The planner hint describing the missing decoration or filter alignment
+ * @function manualAggregateViewHint
+ * @memberOf module:for-couchdb
+ */
+export function manualAggregateViewHint(
+  clazz: Constructor | undefined,
+  kind: string,
+  attribute?: string,
+  options: { filtered?: boolean; reason?: string } = {}
+): string {
+  const modelName = clazz?.name ?? "<unknown model>";
+  const attributeName = attribute ?? "<attribute>";
+  const decorator =
+    kind === "groupBy"
+      ? "@groupBy({ ... })"
+      : kind === "avg"
+        ? "@sum() and @count()"
+        : `@${kind}(...)`;
+  const filterHint = options.filtered
+    ? ` Add an equivalent condition to the ${decorator} metadata or constrain the filter to the view leading key attribute.`
+    : "";
+  const reason = options.reason ? ` (${options.reason})` : "";
+  return `CouchDB ${kind} aggregation on "${attributeName}" for ${modelName} could not be served by a server-side view/reduce${reason}.${filterHint} Declare ${decorator} on "${attributeName}" so CouchDB computes the aggregation in the view.`;
+}
+
+/**
+ * @description Warns once per aggregate shape when a manual document scan is used
+ * @summary Builds a deduplication key from the model name, aggregate kind, attribute, reason, and filter state, skips logging when that shape was already reported within the bounded dedup set, and otherwise logs a warning that the aggregate or `groupBy` is falling back to a paginated Mango document scan. The message includes the effective `aggregateMaxDocs` bound and `aggregatePageSize` when supplied, or notes that the guard is disabled for `Infinity`, followed by {@link manualAggregateViewHint}.
+ * @param {Constructor} [clazz] - The model constructor being aggregated
+ * @param {string} kind - The aggregate kind (for example `count`, `sum`, `distinct`, `avg`, or `groupBy`)
+ * @param {string} [attribute] - The aggregated attribute, when known
+ * @param {MangoPlannerLog} [log] - Optional logger receiving the warning; no warning is emitted without `log.warn`
+ * @param {Object} [options={}] - Warning options
+ * @param {string} [options.reason] - Why the server-side view path was unavailable
+ * @param {boolean} [options.filtered] - Whether the query carries a where filter
+ * @param {number} [options.maxDocs] - The effective document guard; `Infinity` disables it
+ * @param {number} [options.pageSize] - The scan page size, when configured
+ * @returns {void}
+ * @function warnManualAggregateScan
+ * @memberOf module:for-couchdb
+ */
+export function warnManualAggregateScan(
+  clazz: Constructor | undefined,
+  kind: string,
+  attribute: string | undefined,
+  log?: MangoPlannerLog,
+  options: {
+    reason?: string;
+    filtered?: boolean;
+    maxDocs?: number;
+    pageSize?: number;
+  } = {}
+): void {
+  if (!log?.warn) return;
+  const key = safeJsonStringify({
+    model: clazz?.name ?? null,
+    kind,
+    attribute: attribute ?? null,
+    reason: options.reason ?? null,
+    filtered: options.filtered ?? null,
+  });
+  if (!REPORTED_MANUAL_AGGREGATE.track(key)) return;
+  const bound =
+    options.maxDocs === undefined
+      ? ""
+      : options.maxDocs === Infinity
+        ? " The document scan guard is disabled."
+        : ` The document scan is bounded to ${options.maxDocs} matching documents in pages of ${options.pageSize ?? "auto"}.`;
+  const reason = options.reason ? ` (${options.reason})` : "";
+  log.warn(
+    `Manual CouchDB ${kind} aggregation${attribute ? ` on "${attribute}"` : ""} for ${clazz?.name ?? "<unknown model>"} is falling back to a paginated Mango document scan${reason}.${bound} ${manualAggregateViewHint(clazz, kind, attribute, options)}`
+  );
+}
 
 /**
  * @description Warns about scan-prone Mango operators in a selector
@@ -843,6 +1005,14 @@ export function warnScanProneMangoOperators(
   }
 }
 
+/**
+ * @description Ensures a Mango query has a deterministic sort order.
+ * @summary Ensures a Mango query has a deterministic sort order.
+ * @param {any} query - The query input.
+ * @param {any} tieBreaker - The tieBreaker input.
+ * @param {any} direction - The direction input.
+ * @returns {any} The resulting value.
+ */
 export function ensureDeterministicSort(
   query: MangoQuery,
   tieBreaker: string,
@@ -859,6 +1029,12 @@ export function ensureDeterministicSort(
   query.sort = [...query.sort, { [tieBreaker]: effectiveDirection }];
 }
 
+/**
+ * @description Enables execution statistics collection for a Mango query.
+ * @summary Enables execution statistics collection for a Mango query.
+ * @param {any} query - The query input.
+ * @returns {any} The resulting value.
+ */
 export function enableMangoExecutionStats(query: MangoQuery): void {
   query.execution_stats = true;
 }

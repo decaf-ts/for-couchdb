@@ -11,9 +11,6 @@ import {
   Statement,
   UnsupportedError,
   ViewKind,
-  columnName as modelColumnName,
-  defaultQueryAttributes as modelDefaultQueryAttributes,
-  tableName as modelTableName,
 } from "@decaf-ts/core";
 import {
   MangoOperator,
@@ -41,10 +38,22 @@ import { CouchDBAdapter } from "../adapter";
 import { CouchDBFlags } from "../types";
 import {
   attachGeneratedUseIndex,
+  manualAggregateViewHint,
+  warnManualAggregateScan,
   warnScanProneMangoOperators,
+  type MangoPlannerLog,
 } from "./planner";
 import { generateIndexName } from "../indexes/generator";
 import { prefixRange } from "./range";
+import {
+  appendToGroupMap,
+  compileAggregateViewFilter,
+  createGroupMap,
+  DEFAULT_AGGREGATE_MAX_DOCS,
+  DEFAULT_AGGREGATE_PAGE_SIZE,
+  evaluateGroupByViewEligibility,
+  groupMapToRecord,
+} from "./aggregate";
 
 type CouchDBViewDescriptor = {
   ddoc: string;
@@ -52,19 +61,27 @@ type CouchDBViewDescriptor = {
   options: Record<string, any>;
 };
 
-type CouchDBAggregateInfo =
-  | {
-      kind: ViewKind;
-      meta: CouchDBViewMetadata;
-      descriptor: CouchDBViewDescriptor;
-      countDistinct?: boolean;
-    }
-  | {
-      kind: "avg";
-      attribute: string;
-      sumDescriptor: CouchDBViewDescriptor;
-      countDescriptor: CouchDBViewDescriptor;
-    };
+type CouchDBViewAggregateInfo = {
+  kind: ViewKind;
+  meta: CouchDBViewMetadata;
+  descriptor: CouchDBViewDescriptor;
+  countDistinct?: boolean;
+  manualReason?: string;
+  filterEmpty?: boolean;
+};
+
+type CouchDBAverageInfo = {
+  kind: "avg";
+  attribute: string;
+  sumDescriptor: CouchDBViewDescriptor;
+  countDescriptor: CouchDBViewDescriptor;
+  sumMeta: CouchDBViewMetadata;
+  countMeta: CouchDBViewMetadata;
+  manualReason?: string;
+  filterEmpty?: boolean;
+};
+
+type CouchDBAggregateInfo = CouchDBViewAggregateInfo | CouchDBAverageInfo;
 
 const escapeRegExp = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -95,6 +112,12 @@ export class CouchDBStatement<
   R,
 > extends Statement<M, A, R, MangoQuery> {
   protected manualAggregation?: CouchDBAggregateInfo;
+  /** @description Whether a `groupBy` query without a usable `@groupBy` view fell back to manual grouping */
+  protected manualGroupByFallback: boolean = false;
+  /** @description The grouped attribute recorded for the manual `groupBy` fallback */
+  protected groupByFallbackAttribute?: string;
+  /** @description The reason recorded when a `groupBy` query cannot use a server-side view */
+  protected groupByFallbackReason?: string;
   protected attributeTypeCache: Map<string, string | undefined> = new Map();
 
   constructor(adapter: A, overrides?: Partial<CouchDBFlags>) {
@@ -102,18 +125,46 @@ export class CouchDBStatement<
   }
 
   /**
+   * @description Resolves the stored column name for a model attribute
+   * @summary Maps a model attribute to its decorated column name. The internal table and sequence keys are returned unchanged.
+   * @param {string} attribute - The model attribute name to resolve
+   * @returns {string} The corresponding stored column name
+   */
+  protected toColumnName(attribute: string): string {
+    if (
+      attribute === CouchDBKeys.TABLE ||
+      attribute === CouchDBKeys.SEQUENCE
+    )
+      return attribute;
+    return Model.columnName(this.fromSelector, attribute as keyof M);
+  }
+
+  /**
    * @description Builds a CouchDB Mango query from the statement
-   * @summary Converts the statement's conditions, selectors, and options into a CouchDB Mango query
+   * @summary Converts the statement's conditions, selectors, and options into a CouchDB Mango query. Before building the Mango query it resolves the aggregate or `groupBy` plan: a filter that compiles to a view key constraint runs as a server-side view query, while a filter that cannot be compiled records a `manualAggregation` plan plus its warning; a `groupBy` query with no usable `@groupBy` view records a manual `groupBy` fallback and warning. Manual plans build the query without a default limit so the bounded paginated scan can read the full matching set.
    * @return {MangoQuery} The built Mango query
    * @throws {Error} If there are invalid query conditions
    * @mermaid
+   * %%{init: {"theme":"base","themeVariables":{"actorBkg":"#eef4ff","actorBorder":"#a9c4f5","actorTextColor":"#1f2937","activationBkgColor":"#eef4ff","activationBorderColor":"#a9c4f5","signalColor":"#1f2937","signalTextColor":"#1f2937"}}}%%
    * sequenceDiagram
+   *   autonumber
    *   participant Statement
    *   participant Repository
    *   participant parseCondition
    *
    *   Statement->>Statement: build()
-   *   Note over Statement: Initialize selectors
+   *   activate Statement
+   *   Note over Statement: Initialize selectors and aggregate fallback state
+   *   Statement->>Statement: buildAggregateInfo()
+   *   alt Aggregate or groupBy plan exists
+   *     alt Manual fallback required
+   *       Statement->>Statement: record manualAggregation and warn
+   *     else View query can serve the plan
+   *       Statement-->>Statement: return aggregate query marker
+   *     end
+   *   else Unsupported groupBy view
+   *     Statement->>Statement: record manualGroupByFallback and warn
+   *   end
    *   Statement->>Repository: Get table name
    *   Repository-->>Statement: Return table name
    *   Statement->>Statement: Create base query
@@ -147,7 +198,7 @@ export class CouchDBStatement<
    *
    *   alt Has limitSelector
    *     Statement->>Statement: Set limit
-   *   else
+   *   else Not a manual aggregate
    *     Statement->>Statement: Use default limit
    *   end
    *
@@ -156,30 +207,40 @@ export class CouchDBStatement<
    *   end
    *
    *   Statement-->>Statement: Return query
+   *   deactivate Statement
    */
-  protected toColumnName(attribute: string): string {
-    if (
-      attribute === CouchDBKeys.TABLE ||
-      attribute === CouchDBKeys.SEQUENCE
-    )
-      return attribute;
-    return modelColumnName(this.fromSelector, attribute as keyof M);
-  }
-
   protected build(): MangoQuery {
     const log = this.log.for(this.build);
     this.manualAggregation = undefined;
+    this.manualGroupByFallback = false;
+    this.groupByFallbackAttribute = undefined;
+    this.groupByFallbackReason = undefined;
     const aggregateInfo = this.buildAggregateInfo();
     if (aggregateInfo) {
-      if (this.shouldUseManualAggregation()) {
+      if (this.shouldUseManualAggregation(aggregateInfo)) {
         this.manualAggregation = aggregateInfo;
+        this.warnManualAggregate(aggregateInfo, log);
       } else {
         return this.createAggregateQuery(aggregateInfo);
       }
+    } else if (!this.selectSelector && this.groupBySelectors?.length) {
+      const attribute = this.resolveSelectorAttribute(
+        this.groupBySelectors[0]
+      );
+      this.manualGroupByFallback = true;
+      this.groupByFallbackAttribute = attribute;
+      this.groupByFallbackReason = attribute
+        ? `no @groupBy view metadata on "${attribute}"`
+        : "groupBy selector cannot be resolved to a model attribute";
+      this.warnManualGroupByFallback(
+        attribute,
+        this.groupByFallbackReason,
+        log
+      );
     }
     const selectors: MangoSelector = {};
     selectors[CouchDBKeys.TABLE] = {};
-    selectors[CouchDBKeys.TABLE] = modelTableName(this.fromSelector);
+    selectors[CouchDBKeys.TABLE] = Model.tableName(this.fromSelector);
     const query: MangoQuery = { selector: selectors };
     if (this.selectSelector)
       query.fields = (this.selectSelector as string[]).map((f) =>
@@ -263,7 +324,8 @@ export class CouchDBStatement<
       }
     }
 
-    const hasManualAggregate = !!this.manualAggregation;
+    const hasManualAggregate =
+      !!this.manualAggregation || this.manualGroupByFallback;
     if (this.limitSelector) {
       query.limit = this.limitSelector;
     } else if (!hasManualAggregate) {
@@ -295,10 +357,10 @@ export class CouchDBStatement<
 
   protected attachDefaultQueryIndex(query: MangoQuery): void {
     if (!this.fromSelector || query.use_index) return;
-    const tableName = modelTableName(this.fromSelector);
+    const tableName = Model.tableName(this.fromSelector);
     let defaultAttrs: string[];
     try {
-      defaultAttrs = modelDefaultQueryAttributes(this.fromSelector) as string[];
+      defaultAttrs = Model.defaultQueryAttributes(this.fromSelector) as string[];
     } catch {
       defaultAttrs = [];
     }
@@ -389,7 +451,7 @@ export class CouchDBStatement<
 
   /**
    * @description Executes a raw Mango query
-   * @summary Sends a raw Mango query to CouchDB and processes the results
+   * @summary Sends a raw Mango query to CouchDB and processes the results. Aggregate query markers dispatch to {@link CouchDBStatement.executeAggregate}; manual aggregate and `groupBy` fallbacks accumulate documents through the bounded paginated {@link CouchDBStatement.fetchManualAggregateDocs} scan instead of issuing a single unbounded Mango query, then compute the aggregate or grouped result from the reverted documents.
    * @template R - The result type
    * @param {MangoQuery} rawInput - The raw Mango query to execute
    * @return {Promise<R>} A promise that resolves to the query results
@@ -400,43 +462,48 @@ export class CouchDBStatement<
     if ((rawInput as any)?.aggregate && aggregator) {
       return this.executeAggregate<R>(aggregator, ctx);
     }
-    // Scope the raw query to this statement's own table. build() does this for
-    // the execute() path; raw() must do the same so a caller cannot use it to
-    // dump or target documents belonging to other tables (cross-table leak).
     const scoped = this.scopeToTable(rawInput);
-    const results: any[] = await this.adapter.raw(scoped, true, ctx);
-
-    // Manual aggregation needs reverted docs to compute the aggregate. The
-    // result is a computed value (not documents), so execute() returns it
-    // unchanged via hasAggregation().
-    if (this.manualAggregation) {
-      const processed = results.map((r) => this.processRecord(r, ctx));
-      const manualResult = this.executeManualAggregation<R>(
-        processed,
-        this.manualAggregation,
-        ctx
+    const groupByFallback =
+      !this.selectSelector && !!this.groupBySelectors?.length;
+    if (this.manualAggregation || groupByFallback) {
+      const target = this.manualAggregation
+        ? this.aggregateTarget(this.manualAggregation)
+        : {
+            kind: "groupBy",
+            attribute:
+              this.groupByFallbackAttribute ??
+              this.resolveSelectorAttribute(this.groupBySelectors?.[0]),
+          };
+      if (!this.manualAggregation && !this.manualGroupByFallback) {
+        this.warnManualGroupByFallback(
+          target.attribute,
+          "groupBy query executed without a usable @groupBy view",
+          this.log.for(this.raw)
+        );
+      }
+      const results = await this.fetchManualAggregateDocs(
+        scoped,
+        ctx,
+        target
       );
-      this.manualAggregation = undefined;
-      return manualResult;
-    }
-
-    // groupBy (without selectSelector) needs reverted docs to build groups.
-    // hasAggregation() is true for groupBy, so execute() returns this unchanged.
-    if (!this.selectSelector && this.groupBySelectors?.length) {
       const processed = results.map((r) => this.processRecord(r, ctx));
+      if (this.manualAggregation) {
+        const manualResult = this.executeManualAggregation<R>(
+          processed,
+          this.manualAggregation,
+          ctx
+        );
+        this.manualAggregation = undefined;
+        return manualResult;
+      }
       return this.groupSelectResults(processed) as R;
     }
+    const results: any[] = await this.adapter.raw(scoped, true, ctx);
 
     if (!this.selectSelector) {
-      // Return raw docs and let execute() perform the single revert. The
-      // previous implementation reverted here AND in execute(), causing a
-      // double-revert that clobbered column-mapped fields (the second revert
-      // looked up column names on already-reverted model instances).
       return results as R;
     }
 
-    // selectSelector is set: process here (core Statement.raw() contract) and
-    // return model instances. execute() returns these unchanged.
     const processor = (r: any) => this.processRecord(r, ctx);
     if (Array.isArray(results)) {
       const mapped = results.map(processor) as unknown as R;
@@ -444,6 +511,266 @@ export class CouchDBStatement<
     }
     const single = processor(results) as unknown as R;
     return (await this.applyAfterHandlersToResult(single, ctx)) as R;
+  }
+
+  /**
+   * @description Extracts the aggregate kind and attribute for logging and errors
+   * @summary Returns the aggregate kind and target attribute from an aggregate descriptor. Average plans report their direct `attribute`, while view-backed plans report the view metadata attribute.
+   * @param {CouchDBAggregateInfo} info - The aggregate descriptor to inspect
+   * @returns {Object} An object with the aggregate `kind` and optional `attribute`
+   */
+  protected aggregateTarget(info: CouchDBAggregateInfo): {
+    kind: string;
+    attribute?: string;
+  } {
+    if (info.kind === "avg") {
+      return { kind: "avg", attribute: info.attribute };
+    }
+    return { kind: info.kind, attribute: info.meta.attribute };
+  }
+
+  /**
+   * @description Warns that an aggregate is falling back to a manual scan
+   * @summary Reads the statement's aggregate execution flags and emits a bounded, per-shape deduplicated planner warning through {@link warnManualAggregateScan}, including the filter reason, document bound, and view metadata hint.
+   * @param {CouchDBAggregateInfo} info - The aggregate plan using the manual fallback
+   * @param {MangoPlannerLog} log - The planner logger that receives the warning
+   * @returns {void}
+   */
+  protected warnManualAggregate(
+    info: CouchDBAggregateInfo,
+    log: MangoPlannerLog
+  ): void {
+    const { maxDocs, pageSize } = this.getAggregateExecutionFlags();
+    const target = this.aggregateTarget(info);
+    warnManualAggregateScan(
+      this.fromSelector,
+      target.kind,
+      target.attribute,
+      log,
+      {
+        reason:
+          info.manualReason ||
+          "aggregate filter cannot be compiled to a server-side view query",
+        filtered: !!this.whereCondition,
+        maxDocs,
+        pageSize,
+      }
+    );
+  }
+
+  /**
+   * @description Warns that a `groupBy` query is falling back to a manual scan
+   * @summary Emits a bounded, per-shape deduplicated planner warning when no usable `@groupBy` view serves the query, using the grouped attribute, fallback reason, filter state, and aggregate document bound.
+   * @param {string} [attribute] - The grouped attribute, when resolvable
+   * @param {string} reason - Why the `@groupBy` view path could not be used
+   * @param {MangoPlannerLog} log - The planner logger that receives the warning
+   * @returns {void}
+   */
+  protected warnManualGroupByFallback(
+    attribute: string | undefined,
+    reason: string,
+    log: MangoPlannerLog
+  ): void {
+    const { maxDocs, pageSize } = this.getAggregateExecutionFlags();
+    warnManualAggregateScan(
+      this.fromSelector,
+      "groupBy",
+      attribute,
+      log,
+      {
+        reason,
+        filtered: !!this.whereCondition,
+        maxDocs,
+        pageSize,
+      }
+    );
+  }
+
+  /**
+   * @description Resolves the effective CouchDB aggregate execution flags
+   * @summary Normalizes the statement overrides into the fallback mode, document guard, and page size. `aggregateFallback` defaults to `"paged"` and only `"error"` disables manual scans. `aggregateMaxDocs` defaults to {@link DEFAULT_AGGREGATE_MAX_DOCS}; `0`, negative numbers, or `Infinity` disable the guard, other positive finite values are floored, and invalid values fall back to the default. `aggregatePageSize` defaults to {@link DEFAULT_AGGREGATE_PAGE_SIZE} and must be a positive finite number.
+   * @returns {Object} The resolved `fallback` mode, `maxDocs` guard, and `pageSize`
+   */
+  protected getAggregateExecutionFlags(): {
+    fallback: "paged" | "error";
+    maxDocs: number;
+    pageSize: number;
+  } {
+    const overrides = (this.overrides || {}) as Partial<CouchDBFlags>;
+    const rawMax = overrides.aggregateMaxDocs;
+    let maxDocs = DEFAULT_AGGREGATE_MAX_DOCS;
+    if (rawMax !== undefined) {
+      const parsed = Number(rawMax);
+      if (parsed === Infinity || (Number.isFinite(parsed) && parsed <= 0)) {
+        maxDocs = Infinity;
+      } else if (Number.isFinite(parsed) && parsed > 0) {
+        maxDocs = Math.floor(parsed);
+      }
+    }
+    const rawPage = Number(overrides.aggregatePageSize);
+    const pageSize =
+      Number.isFinite(rawPage) && rawPage > 0
+        ? Math.floor(rawPage)
+        : DEFAULT_AGGREGATE_PAGE_SIZE;
+    const fallback =
+      overrides.aggregateFallback === "error" ? "error" : "paged";
+    return { fallback, maxDocs, pageSize };
+  }
+
+  /**
+   * @description Builds the error thrown when a manual aggregate scan is rejected
+   * @summary Creates a {@link QueryError} explaining why the aggregate or `groupBy` query cannot fall back to a document scan, including the table, target kind and attribute, guard state, view metadata hint, and the flags that would allow the bounded scan.
+   * @param {Object} target - The aggregate target with its `kind` and optional `attribute`
+   * @param {number} maxDocs - The effective `aggregateMaxDocs` bound, or `Infinity` when disabled
+   * @param {string} [reason] - The specific reason the scan was rejected
+   * @returns {QueryError} The error to throw for the rejected fallback
+   */
+  protected manualAggregateScanError(
+    target: { kind: string; attribute?: string },
+    maxDocs: number,
+    reason?: string
+  ): QueryError {
+    const table = this.fromSelector
+      ? Model.tableName(this.fromSelector)
+      : "<unknown table>";
+    const attrDesc = target.attribute ? ` on "${target.attribute}"` : "";
+    const guard =
+      maxDocs === Infinity
+        ? "The document scan guard is disabled."
+        : `The document scan is bounded to ${maxDocs} matching documents.`;
+    const hint = manualAggregateViewHint(
+      this.fromSelector,
+      target.kind,
+      target.attribute,
+      {
+        filtered: !!this.whereCondition,
+        reason,
+      }
+    );
+    return new QueryError(
+      `Cannot run CouchDB ${target.kind} aggregation${attrDesc} on table "${table}" via manual scan: ${reason ?? "manual fallback is disabled"}. ${guard} ${hint} Set aggregateFallback to "paged" or raise aggregateMaxDocs to allow the bounded scan.`
+    );
+  }
+
+  /**
+   * @description Loads the documents for a manual aggregate or `groupBy` scan
+   * @summary Executes the base Mango query in bounded pages and accumulates the matching documents. When `aggregateFallback` is `"error"` it throws before issuing any manual query. Otherwise it pages with `aggregatePageSize`, honoring the statement's skip offset and limit while enforcing the `aggregateMaxDocs` guard by requesting one extra row and throwing {@link QueryError} when the bound is exceeded. Paging resumes with the server bookmark when present, ignoring PouchDB's `"nil"` sentinel, and falls back to advancing `skip` when no usable bookmark is returned. A non-positive statement limit returns an empty result without querying.
+   * @param {MangoQuery} baseQuery - The scoped Mango query to page through
+   * @param {ContextOf<A>} ctx - The execution context forwarded to the adapter
+   * @param {Object} target - The aggregate target with its `kind` and optional `attribute` for errors
+   * @returns {Promise<any[]>} A promise resolving with the accumulated matching documents
+   * @throws {QueryError} When `aggregateFallback` is `"error"` or the document count exceeds `aggregateMaxDocs`
+   * @mermaid
+   * %%{init: {"theme":"base","themeVariables":{"actorBkg":"#eef4ff","actorBorder":"#a9c4f5","actorTextColor":"#1f2937","activationBkgColor":"#eef4ff","activationBorderColor":"#a9c4f5","signalColor":"#1f2937","signalTextColor":"#1f2937"}}}%%
+   * sequenceDiagram
+   *   autonumber
+   *   participant Statement
+   *   participant Flags as getAggregateExecutionFlags
+   *   participant Adapter as CouchDBAdapter
+   *
+   *   Statement->>Flags: resolve fallback, maxDocs, pageSize
+   *   Flags-->>Statement: flags
+   *   alt aggregateFallback is "error"
+   *     Statement-->>Statement: throw QueryError before any scan
+   *   else paged fallback
+   *     loop until limit, page shortfall, or guard exceeded
+   *       Statement->>Statement: compute pageLimit within limit and guard
+   *       Statement->>Adapter: raw(pageQuery, false, ctx)
+   *       activate Adapter
+   *       Adapter-->>Statement: docs and optional bookmark
+   *       deactivate Adapter
+   *       Statement->>Statement: accumulate docs and check aggregateMaxDocs
+   *       alt bookmark usable and not "nil"
+   *         Statement->>Statement: continue from bookmark
+   *       else no usable bookmark
+   *         Statement->>Statement: advance skip by collected count
+   *       end
+   *     end
+   *     Statement-->>Statement: return collected documents
+   *   end
+   */
+  protected async fetchManualAggregateDocs(
+    baseQuery: MangoQuery,
+    ctx: ContextOf<A>,
+    target: { kind: string; attribute?: string }
+  ): Promise<any[]> {
+    const flags = this.getAggregateExecutionFlags();
+    if (flags.fallback === "error") {
+      throw this.manualAggregateScanError(
+        target,
+        flags.maxDocs,
+        'manual aggregation fallback is disabled by aggregateFallback: "error"'
+      );
+    }
+    if (this.limitSelector !== undefined && this.limitSelector <= 0) {
+      return [];
+    }
+    const offset = this.offsetSelector ?? 0;
+    const maxDocs = flags.maxDocs;
+    const guardLimit = maxDocs === Infinity ? Infinity : maxDocs + 1;
+    const collected: any[] = [];
+    let skip = offset;
+    let bookmark: string | undefined;
+    while (true) {
+      const remainingUser =
+        this.limitSelector === undefined
+          ? Infinity
+          : Math.floor(this.limitSelector - collected.length);
+      const remainingGuard = Math.floor(guardLimit - collected.length);
+      const pageLimit = Math.min(
+        flags.pageSize,
+        remainingUser,
+        remainingGuard
+      );
+      if (pageLimit <= 0) break;
+      const pageQuery: MangoQuery = { ...baseQuery, limit: pageLimit };
+      delete (pageQuery as any).bookmark;
+      delete (pageQuery as any).skip;
+      if (bookmark) {
+        (pageQuery as any).bookmark = bookmark;
+      } else if (skip > 0) {
+        pageQuery.skip = skip;
+      }
+      const response: any = await this.adapter.raw(
+        pageQuery,
+        false as any,
+        ctx
+      );
+      const docs: any[] = Array.isArray(response)
+        ? response
+        : Array.isArray(response?.docs)
+          ? response.docs
+          : [];
+      if (docs.length) collected.push(...docs);
+      if (maxDocs !== Infinity && collected.length > maxDocs) {
+        throw this.manualAggregateScanError(
+          target,
+          maxDocs,
+          `matching document count exceeded the aggregateMaxDocs guard of ${maxDocs}`
+        );
+      }
+      if (
+        this.limitSelector !== undefined &&
+        collected.length >= this.limitSelector
+      ) {
+        break;
+      }
+      if (docs.length < pageLimit) break;
+      const nextBookmark =
+        typeof response?.bookmark === "string" &&
+        response.bookmark.length > 0 &&
+        response.bookmark !== "nil"
+          ? response.bookmark
+          : undefined;
+      if (nextBookmark && nextBookmark !== bookmark) {
+        bookmark = nextBookmark;
+        skip = offset + collected.length;
+      } else {
+        bookmark = undefined;
+        skip = offset + collected.length;
+      }
+    }
+    return collected;
   }
 
   /**
@@ -457,7 +784,7 @@ export class CouchDBStatement<
    */
   protected scopeToTable(rawInput: MangoQuery): MangoQuery {
     if (!this.fromSelector) return rawInput;
-    const tableName = modelTableName(this.fromSelector);
+    const tableName = Model.tableName(this.fromSelector);
     const base =
       rawInput && typeof rawInput === "object" ? rawInput : ({} as MangoQuery);
     const selector = Object.assign(
@@ -504,6 +831,12 @@ export class CouchDBStatement<
    *
    *   Statement-->>Statement: Return query with selector
    */
+  /**
+   * @description Resolves the aggregate descriptor for the statement's selectors
+   * @summary Builds the aggregate plan for the statement's `avg`, `count`, `countDistinct`, `max`, `min`, `sum`, `distinct`, or `groupBy` selector. Scalar, distinct, and average plans compile the where condition against the view metadata through {@link CouchDBStatement.applyAggregateFilterPlan}; the `groupBy` path builds a `reduce: false` view descriptor and records a manual reason when the view metadata is ineligible. Throws a `UnsupportedError` when a required aggregate decorator is missing.
+   * @returns {CouchDBAggregateInfo | undefined} The aggregate descriptor, or `undefined` when the statement has no aggregate selector
+   * @throws {UnsupportedError} When the decorator required for an aggregate selector is missing
+   */
   protected buildAggregateInfo(): CouchDBAggregateInfo | undefined {
     if (!this.fromSelector) return undefined;
 
@@ -513,19 +846,26 @@ export class CouchDBStatement<
       if (!sumInfo) throw this.missingDecorator("sum", attribute);
       const countInfo = this.createAggregateDescriptor("count", attribute);
       if (!countInfo) throw this.missingDecorator("count", attribute);
-      return {
+      const info: CouchDBAverageInfo = {
         kind: "avg",
         attribute,
         sumDescriptor: sumInfo.descriptor,
         countDescriptor: countInfo.descriptor,
+        sumMeta: sumInfo.meta,
+        countMeta: countInfo.meta,
       };
+      this.applyAggregateFilterPlan(info, [
+        { descriptor: sumInfo.descriptor, meta: sumInfo.meta },
+        { descriptor: countInfo.descriptor, meta: countInfo.meta },
+      ]);
+      return info;
     }
 
     if (typeof this.countDistinctSelector !== "undefined") {
       const attribute = this.resolveSelectorAttribute(
         this.countDistinctSelector
       );
-      const info = this.createAggregateDescriptor("distinct", attribute);
+      const info = this.createPlannedAggregateDescriptor("distinct", attribute);
       if (!info) throw this.missingDecorator("distinct", attribute);
       info.countDistinct = true;
       return info;
@@ -533,51 +873,167 @@ export class CouchDBStatement<
 
     if (typeof this.countSelector !== "undefined") {
       const attribute = this.resolveSelectorAttribute(this.countSelector);
-      const info = this.createAggregateDescriptor("count", attribute);
+      const info = this.createPlannedAggregateDescriptor("count", attribute);
       if (!info) throw this.missingDecorator("count", attribute);
       return info;
     }
 
     if (this.maxSelector) {
       const attribute = this.resolveSelectorAttribute(this.maxSelector);
-      const info = this.createAggregateDescriptor("max", attribute);
+      const info = this.createPlannedAggregateDescriptor("max", attribute);
       if (!info) throw this.missingDecorator("max", attribute);
       return info;
     }
 
     if (this.minSelector) {
       const attribute = this.resolveSelectorAttribute(this.minSelector);
-      const info = this.createAggregateDescriptor("min", attribute);
+      const info = this.createPlannedAggregateDescriptor("min", attribute);
       if (!info) throw this.missingDecorator("min", attribute);
       return info;
     }
 
     if (this.sumSelector) {
       const attribute = this.resolveSelectorAttribute(this.sumSelector);
-      const info = this.createAggregateDescriptor("sum", attribute);
+      const info = this.createPlannedAggregateDescriptor("sum", attribute);
       if (!info) throw this.missingDecorator("sum", attribute);
       return info;
     }
 
     if (this.distinctSelector) {
       const attribute = this.resolveSelectorAttribute(this.distinctSelector);
-      const info = this.createAggregateDescriptor("distinct", attribute);
+      const info = this.createPlannedAggregateDescriptor(
+        "distinct",
+        attribute
+      );
       if (!info) throw this.missingDecorator("distinct", attribute);
       return info;
+    }
+
+    if (!this.selectSelector && this.groupBySelectors?.length) {
+      const attribute = this.resolveSelectorAttribute(this.groupBySelectors[0]);
+      if (attribute) return this.createGroupByAggregateInfo(attribute);
     }
 
     return undefined;
   }
 
+  /**
+   * @description Creates an aggregate view descriptor and compiles its filter plan
+   * @summary Resolves the view metadata for the given aggregate kind and attribute, builds the descriptor with {@link CouchDBStatement.createAggregateDescriptor}, and applies the statement's where condition through {@link CouchDBStatement.applyAggregateFilterPlan}. Returns `undefined` when no matching view metadata exists.
+   * @param {ViewKind} kind - The aggregate view kind to resolve
+   * @param {string} [attribute] - The target attribute, when required by the aggregate
+   * @returns {CouchDBViewAggregateInfo | undefined} The planned descriptor with its compiled filter options or manual reason
+   */
+  protected createPlannedAggregateDescriptor(
+    kind: ViewKind,
+    attribute?: string
+  ): CouchDBViewAggregateInfo | undefined {
+    const info = this.createAggregateDescriptor(kind, attribute);
+    if (!info) return undefined;
+    this.applyAggregateFilterPlan(info, [
+      { descriptor: info.descriptor, meta: info.meta },
+    ]);
+    return info;
+  }
+
+  /**
+   * @description Builds the `@groupBy` view descriptor for grouped results
+   * @summary Resolves the `@groupBy` view metadata for the attribute and creates a `reduce: false` view descriptor so the view returns documents for prototype-safe grouping. When the metadata fails {@link evaluateGroupByViewEligibility}, the ineligibility reason is recorded as the manual fallback reason before the where condition is compiled. Returns `undefined` when the model has no matching `@groupBy` metadata.
+   * @param {string} attribute - The attribute being grouped by
+   * @returns {CouchDBViewAggregateInfo | undefined} The groupBy view descriptor, or `undefined` without matching metadata
+   */
+  protected createGroupByAggregateInfo(
+    attribute: string
+  ): CouchDBViewAggregateInfo | undefined {
+    if (!this.fromSelector) return undefined;
+    const metas = findViewMetadata(this.fromSelector, "groupBy", attribute);
+    if (!metas.length) return undefined;
+    const meta = metas[0];
+    const tableName = Model.tableName(this.fromSelector);
+    const viewName = generateViewName(
+      tableName,
+      meta.attribute,
+      "groupBy",
+      meta
+    );
+    const ddoc = meta.ddoc || generateDesignDocName(tableName, viewName);
+    const eligibility = evaluateGroupByViewEligibility(meta);
+    const info: CouchDBViewAggregateInfo = {
+      kind: "groupBy",
+      meta,
+      descriptor: {
+        ddoc,
+        view: viewName,
+        options: { reduce: false },
+      },
+    };
+    this.applyAggregateFilterPlan(
+      info,
+      [{ descriptor: info.descriptor, meta }],
+      eligibility.eligible ? undefined : eligibility.reason
+    );
+    return info;
+  }
+
+  /**
+   * @description Compiles the statement filter into each aggregate view descriptor
+   * @summary Applies `preReason` immediately as the manual fallback reason when supplied. Otherwise, with a where condition present, compiles the filter against each descriptor's view metadata using {@link compileAggregateViewFilter} and merges the resulting view options into the descriptor. A `"manual"` plan records its reason and stops; if every descriptor compiles to an empty range the aggregate is marked `filterEmpty`, while a mix of empty and non-empty plans falls back to manual execution because the view plans are inconsistent.
+   * @param {CouchDBAggregateInfo} info - The aggregate descriptor receiving the manual or empty state
+   * @param {Array} entries - The descriptor/metadata pairs to compile against
+   * @param {string} [preReason] - An eligibility reason that forces the manual fallback before compiling
+   * @returns {void}
+   */
+  protected applyAggregateFilterPlan(
+    info: CouchDBAggregateInfo,
+    entries: Array<{
+      descriptor: CouchDBViewDescriptor;
+      meta: CouchDBViewMetadata;
+    }>,
+    preReason?: string
+  ): void {
+    if (preReason) {
+      info.manualReason = preReason;
+      return;
+    }
+    if (!this.whereCondition) return;
+    let emptyCount = 0;
+    for (const entry of entries) {
+      const plan = compileAggregateViewFilter(
+        this.whereCondition,
+        entry.meta,
+        (attribute) => this.toColumnName(attribute)
+      );
+      if (plan.mode === "manual") {
+        info.manualReason = plan.reason;
+        return;
+      }
+      Object.assign(entry.descriptor.options, plan.options);
+      if (plan.empty) emptyCount += 1;
+    }
+    if (emptyCount === entries.length) {
+      info.filterEmpty = true;
+    } else if (emptyCount > 0) {
+      info.manualReason =
+        "view filter plans produced inconsistent empty ranges";
+    }
+  }
+
+  /**
+   * @description Creates the CouchDB view descriptor for an aggregate
+   * @summary Resolves the view metadata for the aggregate kind and attribute and builds the design-document/view descriptor with its reduce and grouping options. Distinct and `groupBy` views set `group: true`; reduce defaults to true when the view defines a reduce or does not return documents.
+   * @param {ViewKind} kind - The aggregate view kind to resolve
+   * @param {string} [attribute] - The target attribute, when required by the aggregate
+   * @returns {CouchDBViewAggregateInfo | undefined} The view descriptor, or `undefined` when no view metadata matches
+   */
   protected createAggregateDescriptor(
     kind: ViewKind,
     attribute?: string
-  ): Extract<CouchDBAggregateInfo, { kind: ViewKind }> | undefined {
+  ): CouchDBViewAggregateInfo | undefined {
     if (!this.fromSelector) return undefined;
     const metas = findViewMetadata(this.fromSelector, kind, attribute);
     if (!metas.length) return undefined;
     const meta = metas[0];
-    const tableName = modelTableName(this.fromSelector);
+    const tableName = Model.tableName(this.fromSelector);
     const viewName = generateViewName(tableName, meta.attribute, kind, meta);
     const ddoc = meta.ddoc || generateDesignDocName(tableName, viewName);
     const options: Record<string, any> = {
@@ -605,26 +1061,201 @@ export class CouchDBStatement<
     } as MangoQuery & { aggregate: true; aggregateInfo: CouchDBAggregateInfo };
   }
 
-  protected shouldUseManualAggregation(): boolean {
-    return !!this.whereCondition;
+  /**
+   * @description Reports whether this statement may run aggregates as view queries
+   * @summary Hook overridden by adapters that cannot execute CouchDB view aggregates. Returning `true` allows the view/reduce path when the filter compiles; returning `false` forces manual aggregation through a document scan, which Fabric uses to keep its aggregation manual.
+   * @returns {boolean} True when server-side view aggregation is supported; defaults to true
+   */
+  protected supportsViewAggregation(): boolean {
+    return true;
   }
 
+  /**
+   * @description Decides whether an aggregate must use the manual document scan
+   * @summary Returns true when {@link CouchDBStatement.supportsViewAggregation} reports false or when the aggregate plan recorded a manual reason from filter compilation or view eligibility. When no descriptor is supplied it resolves one through {@link CouchDBStatement.buildAggregateInfo}.
+   * @param {CouchDBAggregateInfo} [info] - The aggregate plan to inspect
+   * @returns {boolean} True when the aggregate should run through the manual scan
+   */
+  protected shouldUseManualAggregation(info?: CouchDBAggregateInfo): boolean {
+    if (!this.supportsViewAggregation()) return true;
+    const aggregate = info ?? this.buildAggregateInfo();
+    return !!aggregate?.manualReason;
+  }
+
+  /**
+   * @description Returns the typed empty result for an aggregate kind
+   * @summary Produces the value an aggregate returns when its compiled filter is contradictory and matches no rows: `0` for average, sum, and count; an empty own-property record for `groupBy`; `0` or `[]` for distinct count versus distinct values; and `null` for min, max, or other scalar aggregates.
+   * @template R The result type expected by the statement
+   * @param {CouchDBAggregateInfo} info - The aggregate descriptor whose empty result is needed
+   * @returns {R} The empty result value for the aggregate kind
+   */
+  protected emptyAggregateResult<R>(info: CouchDBAggregateInfo): R {
+    if (info.kind === "avg") return 0 as unknown as R;
+    if (info.kind === "groupBy") {
+      return groupMapToRecord(createGroupMap()) as unknown as R;
+    }
+    if (info.kind === "sum" || info.kind === "count") {
+      return 0 as unknown as R;
+    }
+    if (info.kind === "distinct") {
+      return (info.countDistinct ? 0 : []) as unknown as R;
+    }
+    return null as unknown as R;
+  }
+
+  /**
+   * @description Applies the document guard to a reduced-view aggregate request
+   * @summary Adds a `limit` of `maxDocs + 1` to view descriptors that request raw rows (`reduce: false`) so the caller can detect when the `aggregateMaxDocs` bound is exceeded without loading an unbounded result set. Reduced views and disabled guards (`Infinity`) are left unchanged; an existing positive limit is lowered to the guard when larger.
+   * @param {CouchDBViewAggregateInfo} info - The view aggregate descriptor whose options are guarded
+   * @returns {number} The effective `aggregateMaxDocs` bound, or `Infinity` when disabled
+   */
+  protected applyViewRowGuard(
+    info: CouchDBViewAggregateInfo
+  ): number {
+    const { maxDocs } = this.getAggregateExecutionFlags();
+    if (info.descriptor.options.reduce !== false || maxDocs === Infinity) {
+      return maxDocs;
+    }
+    const options = info.descriptor.options;
+    const guard = maxDocs + 1;
+    const current =
+      typeof options.limit === "number" && options.limit > 0
+        ? options.limit
+        : undefined;
+    options.limit = current === undefined ? guard : Math.min(current, guard);
+    return maxDocs;
+  }
+
+  /**
+   * @description Executes a compiled aggregate plan on its view path
+   * @summary Returns the typed empty result when the compiled filter is contradictory, dispatches average plans to {@link CouchDBStatement.handleAverage}, and dispatches `groupBy` plans to {@link CouchDBStatement.executeGroupByView}. Other view aggregates apply the `aggregateMaxDocs` row guard, query the CouchDB view, and throw a {@link QueryError} when a `reduce: false` view returns more rows than the guard allows before processing the response.
+   * @template R The aggregate result type
+   * @param {CouchDBAggregateInfo} info - The aggregate plan to execute
+   * @param {ContextOf<A>} ctx - The execution context forwarded to the view request
+   * @returns {Promise<R>} A promise resolving with the aggregate result
+   * @throws {QueryError} When a row-returning view exceeds `aggregateMaxDocs`
+   */
   protected async executeAggregate<R>(
     info: CouchDBAggregateInfo,
     ctx: ContextOf<A>
   ): Promise<R> {
+    if (info.filterEmpty) return this.emptyAggregateResult<R>(info);
     if (!this.isViewAggregate(info)) {
       return this.handleAverage<R>(info, ctx);
     }
+    const viewInfo = info as CouchDBViewAggregateInfo;
+    if (viewInfo.kind === "groupBy") {
+      return this.executeGroupByView<R>(viewInfo, ctx);
+    }
     const couchAdapter = this.getCouchAdapter();
-    const viewInfo = info as Extract<CouchDBAggregateInfo, { kind: ViewKind }>;
+    const maxDocs = this.applyViewRowGuard(viewInfo);
     const response = await couchAdapter.view<ViewResponse>(
       viewInfo.descriptor.ddoc,
       viewInfo.descriptor.view,
       viewInfo.descriptor.options,
       ctx
     );
+    if (
+      viewInfo.descriptor.options.reduce === false &&
+      maxDocs !== Infinity &&
+      (response.rows || []).length > maxDocs
+    ) {
+      throw this.manualAggregateScanError(
+        { kind: viewInfo.kind, attribute: viewInfo.meta.attribute },
+        maxDocs,
+        `view returned more than the aggregateMaxDocs guard of ${maxDocs} rows`
+      );
+    }
     return this.processViewResponse<R>(info, response);
+  }
+
+  /**
+   * @description Executes a `groupBy` aggregate against its `reduce: false` view
+   * @summary Queries the `@groupBy` view with `reduce: false` so CouchDB returns documents, applying the statement's skip offset and limit together with the `aggregateMaxDocs` row guard. A non-positive limit returns an empty own-property record without querying; a result exceeding the guard throws {@link QueryError}. Documents are reverted, keyed with {@link CouchDBStatement.groupKey}, accumulated in a prototype-safe `Map`, and materialized into an own-property object.
+   * @template R The grouped result type
+   * @param {CouchDBViewAggregateInfo} info - The groupBy view descriptor
+   * @param {ContextOf<A>} ctx - The execution context forwarded to the view request
+   * @returns {Promise<R>} A promise resolving with the grouped documents keyed by group value
+   * @throws {QueryError} When the view returns more documents than `aggregateMaxDocs` allows
+   * @mermaid
+   * %%{init: {"theme":"base","themeVariables":{"actorBkg":"#eef4ff","actorBorder":"#a9c4f5","actorTextColor":"#1f2937","activationBkgColor":"#eef4ff","activationBorderColor":"#a9c4f5","signalColor":"#1f2937","signalTextColor":"#1f2937"}}}%%
+   * sequenceDiagram
+   *   autonumber
+   *   participant Statement
+   *   participant Flags as getAggregateExecutionFlags
+   *   participant Adapter as CouchDBAdapter
+   *
+   *   Statement->>Flags: resolve maxDocs
+   *   Flags-->>Statement: flags
+   *   Statement->>Statement: apply skip and guarded limit to view options
+   *   alt limit is zero or negative
+   *     Statement-->>Statement: return empty record
+   *   else query view
+   *     Statement->>Adapter: view(ddoc, view, options, ctx)
+   *     activate Adapter
+   *     Adapter-->>Statement: rows
+   *     deactivate Adapter
+   *     alt rows exceed aggregateMaxDocs
+   *       Statement-->>Statement: throw QueryError
+   *     else within guard
+   *       loop each row
+   *         Statement->>Statement: processRecord(row) and groupKey(attribute)
+   *         Statement->>Statement: appendToGroupMap
+   *       end
+   *       Statement-->>Statement: return own-property record
+   *     end
+   *   end
+   */
+  protected async executeGroupByView<R>(
+    info: CouchDBViewAggregateInfo,
+    ctx: ContextOf<A>
+  ): Promise<R> {
+    const flags = this.getAggregateExecutionFlags();
+    const options = info.descriptor.options;
+    if (this.offsetSelector !== undefined && this.offsetSelector > 0) {
+      options.skip = this.offsetSelector;
+    }
+    if (this.limitSelector !== undefined) {
+      if (this.limitSelector <= 0) {
+        return groupMapToRecord(createGroupMap()) as unknown as R;
+      }
+      options.limit = Math.min(
+        options.limit ?? Infinity,
+        Math.floor(this.limitSelector),
+        flags.maxDocs === Infinity ? Infinity : flags.maxDocs + 1
+      );
+    } else if (flags.maxDocs !== Infinity) {
+      options.limit = Math.min(
+        options.limit ?? Infinity,
+        flags.maxDocs + 1
+      );
+    }
+    const couchAdapter = this.getCouchAdapter();
+    const response = await couchAdapter.view<ViewResponse>(
+      info.descriptor.ddoc,
+      info.descriptor.view,
+      options,
+      ctx
+    );
+    const rows = response.rows || [];
+    if (flags.maxDocs !== Infinity && rows.length > flags.maxDocs) {
+      throw this.manualAggregateScanError(
+        { kind: "groupBy", attribute: info.meta.attribute },
+        flags.maxDocs,
+        `groupBy view returned more than the aggregateMaxDocs guard of ${flags.maxDocs} documents`
+      );
+    }
+    const attribute = info.meta.attribute;
+    const grouped = createGroupMap();
+    rows.forEach((row: any) => {
+      const rawDoc = row.value ?? row.doc ?? row;
+      const doc = this.processRecord(rawDoc, ctx);
+      const key = this.groupKey(
+        this.convertValueByAttribute(attribute, (doc as any)?.[attribute])
+      );
+      appendToGroupMap(grouped, key, doc);
+    });
+    return groupMapToRecord(grouped) as unknown as R;
   }
 
   protected async handleAverage<R>(
@@ -785,30 +1416,42 @@ export class CouchDBStatement<
     return currentValue as unknown as R;
   }
 
+  /**
+   * @description Groups documents by an attribute for manual aggregation
+   * @summary Collects the attribute value from each document, derives a group key with {@link CouchDBStatement.groupKey}, accumulates documents in a prototype-safe `Map` via {@link appendToGroupMap}, and materializes an own-property normal-prototype record via {@link groupMapToRecord}.
+   * @template R The grouped result type
+   * @param {any[]} docs - The documents to group
+   * @param {string} attribute - The attribute to group by
+   * @returns {R} The grouped documents keyed by serialized group value
+   */
   protected computeGroupBy<R>(docs: any[], attribute: string): R {
-    const grouped: Record<string, any[]> = {};
+    const grouped = createGroupMap();
     const values = this.collectValues(docs, attribute);
     docs.forEach((doc, index) => {
       const key = this.groupKey(values[index]);
-      if (!grouped[key]) grouped[key] = [];
-      grouped[key].push(doc);
+      appendToGroupMap(grouped, key, doc);
     });
-    return grouped as unknown as R;
+    return groupMapToRecord(grouped) as unknown as R;
   }
 
+  /**
+   * @description Groups selected documents by the statement's `groupBy` selector
+   * @summary Uses the first `groupBy` selector attribute, converts values by attribute type, derives group keys with {@link CouchDBStatement.groupKey}, accumulates documents in a prototype-safe `Map`, and returns an own-property normal-prototype record. Returns an empty object when no `groupBy` selector or attribute can be resolved.
+   * @param {any[]} docs - The reverted documents to group
+   * @returns {Record<string, any[]>} The grouped documents keyed by serialized group value
+   */
   protected groupSelectResults(docs: any[]): Record<string, any[]> {
     if (!this.groupBySelectors?.length) return {};
     const attribute = this.resolveSelectorAttribute(this.groupBySelectors[0]);
     if (!attribute) return {};
-    const grouped: Record<string, any[]> = {};
+    const grouped = createGroupMap();
     docs.forEach((doc) => {
       const key = this.groupKey(
         this.convertValueByAttribute(attribute, doc[attribute])
       );
-      if (!grouped[key]) grouped[key] = [];
-      grouped[key].push(doc);
+      appendToGroupMap(grouped, key, doc);
     });
-    return grouped;
+    return groupMapToRecord(grouped);
   }
 
   protected collectValues(docs: any[], attribute: string): any[] {
@@ -910,7 +1553,7 @@ export class CouchDBStatement<
   ): UnsupportedError {
     const decorator = this.decoratorForKind(kind);
     const table = this.fromSelector
-      ? modelTableName(this.fromSelector)
+      ? Model.tableName(this.fromSelector)
       : "<unknown table>";
     const attributeDesc = attribute ? ` on "${attribute}"` : "";
     return new UnsupportedError(
